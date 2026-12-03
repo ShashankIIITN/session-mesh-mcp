@@ -1,7 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
 import { createLogger } from '../utils/logger.js';
 import type { StorageAdapter } from '../storage/types.js';
 import type { OrchestratorConfig } from '../config/schema.js';
+import { sanitizeConfigForExport } from '../config/loader.js';
 import type { AgentPool } from '../agents/agent-pool.js';
 import type { SessionManager } from '../sessions/session-manager.js';
 import { renderDashboardHtml } from './ui.js';
@@ -9,9 +12,44 @@ import { eventBus, type DashboardEvent } from './events.js';
 
 const logger = createLogger('dashboard-server');
 
+const MAX_SSE_CLIENTS = 50;
+const SSE_HEARTBEAT_MS = 25_000;
+const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
+const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+class HttpBodyError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const hashA = createHash('sha256').update(a).digest();
+  const hashB = createHash('sha256').update(b).digest();
+  return timingSafeEqual(hashA, hashB);
+}
+
+function decodeRouteParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export class DashboardServer {
   private server: Server | null = null;
   private sseClients = new Set<ServerResponse>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private listeningPort: number;
+  private eventListenerAttached = false;
+
+  private readonly onEvent = (ev: DashboardEvent): void => {
+    this.broadcastSse(ev);
+  };
 
   constructor(
     private port: number,
@@ -20,72 +58,154 @@ export class DashboardServer {
     private agentPool: AgentPool,
     private sessionManager?: SessionManager,
   ) {
-    // Forward internal events to all active SSE subscribers
-    eventBus.on('event', (ev: DashboardEvent) => {
-      this.broadcastSse(ev);
-    });
+    this.listeningPort = port;
   }
 
-  async start(): Promise<void> {
-    return new Promise((resolve) => {
-      this.server = createServer((req, res) => {
+  getPort(): number {
+    return this.listeningPort;
+  }
+
+  async start(options?: { throwOnError?: boolean }): Promise<boolean> {
+    if (this.server) return true;
+
+    if (!this.eventListenerAttached) {
+      eventBus.on('event', this.onEvent);
+      this.eventListenerAttached = true;
+    }
+
+    return new Promise((resolve, reject) => {
+      const server = createServer((req, res) => {
         this.handleRequest(req, res).catch((err) => {
           logger.error({ error: err }, 'Unhandled error in dashboard server');
           if (!res.headersSent) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Internal server error' }));
+            this.sendJson(res, 500, { error: 'Internal server error' });
           }
         });
       });
 
-      this.server.on('error', (err: any) => {
+      server.requestTimeout = 30_000;
+      server.headersTimeout = 10_000;
+      this.server = server;
+
+      let settled = false;
+      server.on('error', (err: NodeJS.ErrnoException) => {
+        if (this.server === server) {
+          this.server = null;
+        }
+        if (this.eventListenerAttached) {
+          eventBus.off('event', this.onEvent);
+          this.eventListenerAttached = false;
+        }
         if (err.code === 'EADDRINUSE') {
-          logger.warn({ port: this.port }, `Dashboard port ${this.port} is already in use. Proceeding without new dashboard instance.`);
-          resolve();
+          logger.warn(
+            { port: this.port },
+            `Dashboard port ${this.port} is already in use. Proceeding without new dashboard instance.`,
+          );
         } else {
           logger.error({ error: err }, 'Dashboard server error');
-          resolve();
+        }
+        if (!settled) {
+          settled = true;
+          if (options?.throwOnError) {
+            reject(err);
+          } else {
+            resolve(false);
+          }
         }
       });
 
-      this.server.listen(this.port, '127.0.0.1', () => {
-        logger.info({ port: this.port }, `Web Dashboard running at http://localhost:${this.port}`);
-        resolve();
+      server.listen(this.port, '127.0.0.1', () => {
+        const addr = server.address() as AddressInfo | null;
+        if (addr && typeof addr.port === 'number') {
+          this.listeningPort = addr.port;
+        }
+        this.startHeartbeat();
+        logger.info(
+          { port: this.listeningPort },
+          `Web Dashboard running at http://localhost:${this.listeningPort}`,
+        );
+        if (!settled) {
+          settled = true;
+          resolve(true);
+        }
       });
     });
   }
 
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.sseClients) {
+        if (client.destroyed || client.writableEnded) {
+          this.sseClients.delete(client);
+          continue;
+        }
+        try {
+          client.write(': ping\n\n');
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+    }, SSE_HEARTBEAT_MS);
+    this.heartbeatTimer.unref?.();
+  }
+
   async stop(): Promise<void> {
+    if (this.eventListenerAttached) {
+      eventBus.off('event', this.onEvent);
+      this.eventListenerAttached = false;
+    }
+
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
     for (const client of this.sseClients) {
-      client.end();
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
     }
     this.sseClients.clear();
 
-    if (this.server) {
-      return new Promise((resolve, reject) => {
-        this.server!.close((err) => {
-          if (err) reject(err);
-          else resolve();
+    const server = this.server;
+    this.server = null;
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+            reject(err);
+          } else {
+            resolve();
+          }
         });
       });
     }
   }
 
+  private setCommonSecurityHeaders(res: ServerResponse): void {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', `http://localhost:${this.port}`);
+    this.setCommonSecurityHeaders(res);
+
+    const url = new URL(req.url ?? '/', `http://localhost:${this.listeningPort}`);
     const pathname = url.pathname;
     const method = req.method ?? 'GET';
 
-    // ── Access control ───────────────────────────────────────────────
     // 1. Host check defends against DNS-rebinding attacks from web pages.
     if (!this.isAllowedHost(req.headers.host)) {
       this.sendJson(res, 403, { error: 'Forbidden: invalid Host header' });
       return;
     }
 
-    // 2. Origin check blocks cross-site requests (e.g. a malicious page POSTing
-    //    to /api/checkpoints/:id/resolve). No wildcard CORS is emitted: the
-    //    dashboard UI is same-origin.
+    // 2. Origin check blocks cross-site requests.
     const origin = req.headers.origin;
     if (origin && !this.isAllowedOrigin(origin)) {
       this.sendJson(res, 403, { error: 'Forbidden: cross-origin request blocked' });
@@ -98,28 +218,48 @@ export class DashboardServer {
       return;
     }
 
-    // 3. Optional shared-secret token (set DASHBOARD_TOKEN). Open the UI as
-    //    http://localhost:PORT/?token=SECRET. EventSource can't set headers, so
-    //    the token is also accepted as a query parameter.
+    // 3. Optional shared-secret token (set DASHBOARD_TOKEN).
     const requiredToken = process.env.DASHBOARD_TOKEN;
     if (requiredToken && pathname.startsWith('/api/')) {
+      const headerToken = req.headers['x-dashboard-token'];
       const provided =
-        (req.headers['x-dashboard-token'] as string | undefined) ?? url.searchParams.get('token');
-      if (provided !== requiredToken) {
+        (typeof headerToken === 'string' ? headerToken : undefined) ?? url.searchParams.get('token');
+      if (!provided || !constantTimeEquals(provided, requiredToken)) {
         this.sendJson(res, 401, { error: 'Unauthorized: missing or invalid dashboard token' });
+        return;
+      }
+    }
+
+    // Enforce Content-Type: application/json on state-changing API POST requests with a body
+    if (method === 'POST' && pathname.startsWith('/api/')) {
+      const contentLength = Number(req.headers['content-length'] ?? '0');
+      const hasBody = contentLength > 0 || req.headers['transfer-encoding'] !== undefined;
+      const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+      if (hasBody && !contentType.includes('application/json')) {
+        this.sendJson(res, 415, { error: 'Unsupported Media Type: expected application/json' });
         return;
       }
     }
 
     // ── Static Dashboard UI ──────────────────────────────────────────
     if (pathname === '/' || pathname.startsWith('/jobs/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy':
+          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';",
+      });
       res.end(renderDashboardHtml());
       return;
     }
 
     // ── SSE Stream ───────────────────────────────────────────────────
     if (pathname === '/api/events') {
+      if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+        this.sendJson(res, 503, { error: 'Too many active SSE subscribers' });
+        return;
+      }
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -128,9 +268,12 @@ export class DashboardServer {
       res.write('data: {"type":"connected"}\n\n');
 
       this.sseClients.add(res);
-      req.on('close', () => {
+      const cleanupClient = () => {
         this.sseClients.delete(res);
-      });
+      };
+      req.on('close', cleanupClient);
+      res.on('close', cleanupClient);
+      res.on('error', cleanupClient);
       return;
     }
 
@@ -175,7 +318,10 @@ export class DashboardServer {
 
     // GET /api/jobs
     if (pathname === '/api/jobs' && method === 'GET') {
-      const limit = Number(url.searchParams.get('limit') ?? '50');
+      const rawLimit = Number(url.searchParams.get('limit') ?? '50');
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+        : 50;
       const jobs = await this.storage.listJobs(limit);
       this.sendJson(res, 200, { jobs });
       return;
@@ -184,7 +330,11 @@ export class DashboardServer {
     // GET /api/jobs/:id
     const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)$/);
     if (jobMatch && method === 'GET') {
-      const jobId = jobMatch[1];
+      const jobId = decodeRouteParam(jobMatch[1]);
+      if (!jobId) {
+        this.sendJson(res, 400, { error: 'Invalid job ID encoding' });
+        return;
+      }
       const job = await this.storage.getJob(jobId);
       if (!job) {
         this.sendJson(res, 404, { error: 'Job not found' });
@@ -197,7 +347,11 @@ export class DashboardServer {
     // GET /api/jobs/:id/messages
     const messagesMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/messages$/);
     if (messagesMatch && method === 'GET') {
-      const jobId = messagesMatch[1];
+      const jobId = decodeRouteParam(messagesMatch[1]);
+      if (!jobId) {
+        this.sendJson(res, 400, { error: 'Invalid job ID encoding' });
+        return;
+      }
       const messages = await this.storage.getAgentTranscript(jobId);
       this.sendJson(res, 200, { messages });
       return;
@@ -206,7 +360,11 @@ export class DashboardServer {
     // GET /api/jobs/:id/artifacts
     const artifactsMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/artifacts$/);
     if (artifactsMatch && method === 'GET') {
-      const jobId = artifactsMatch[1];
+      const jobId = decodeRouteParam(artifactsMatch[1]);
+      if (!jobId) {
+        this.sendJson(res, 400, { error: 'Invalid job ID encoding' });
+        return;
+      }
       const artifacts = await this.storage.listArtifacts(jobId);
       this.sendJson(res, 200, { artifacts });
       return;
@@ -215,8 +373,12 @@ export class DashboardServer {
     // GET /api/jobs/:id/artifacts/:name
     const artifactContentMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/artifacts\/([^/]+)$/);
     if (artifactContentMatch && method === 'GET') {
-      const jobId = artifactContentMatch[1];
-      const name = decodeURIComponent(artifactContentMatch[2]);
+      const jobId = decodeRouteParam(artifactContentMatch[1]);
+      const name = decodeRouteParam(artifactContentMatch[2]);
+      if (!jobId || !name) {
+        this.sendJson(res, 400, { error: 'Invalid URL encoding' });
+        return;
+      }
       const content = await this.storage.getArtifact(jobId, name);
       if (content === null) {
         this.sendJson(res, 404, { error: 'Artifact not found' });
@@ -229,7 +391,11 @@ export class DashboardServer {
     // GET /api/jobs/:id/checkpoints
     const checkpointsMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/checkpoints$/);
     if (checkpointsMatch && method === 'GET') {
-      const jobId = checkpointsMatch[1];
+      const jobId = decodeRouteParam(checkpointsMatch[1]);
+      if (!jobId) {
+        this.sendJson(res, 400, { error: 'Invalid job ID encoding' });
+        return;
+      }
       const checkpoints = await this.storage.getPendingCheckpoints(jobId);
       this.sendJson(res, 200, { checkpoints });
       return;
@@ -238,15 +404,37 @@ export class DashboardServer {
     // POST /api/checkpoints/:id/resolve
     const resolveMatch = pathname.match(/^\/api\/checkpoints\/([^/]+)\/resolve$/);
     if (resolveMatch && method === 'POST') {
-      const checkpointId = resolveMatch[1];
-      const body = await this.readJsonBody(req);
-      const decision = body.decision === 'approve' ? 'approve' : 'reject';
-      const feedback = typeof body.feedback === 'string' ? body.feedback : undefined;
+      const checkpointId = decodeRouteParam(resolveMatch[1]);
+      if (!checkpointId) {
+        this.sendJson(res, 400, { error: 'Invalid checkpoint ID encoding' });
+        return;
+      }
+      try {
+        const body = await this.readJsonBody(req);
+        if (body.decision !== 'approve' && body.decision !== 'reject') {
+          this.sendJson(res, 400, { error: 'decision must be "approve" or "reject"' });
+          return;
+        }
+        const existing = await this.storage.getCheckpoint(checkpointId);
+        if (!existing) {
+          this.sendJson(res, 404, { error: 'Checkpoint not found' });
+          return;
+        }
+        if (existing.status !== 'pending') {
+          this.sendJson(res, 409, { error: `Checkpoint already ${existing.status}` });
+          return;
+        }
 
-      await this.storage.resolveCheckpoint(checkpointId, decision, feedback);
-      eventBus.emitJobEvent('checkpoint_resolved', '', { checkpointId, decision, feedback });
-
-      this.sendJson(res, 200, { success: true, checkpointId, decision });
+        const feedback = typeof body.feedback === 'string' ? body.feedback : undefined;
+        await this.storage.resolveCheckpoint(checkpointId, body.decision, feedback);
+        this.sendJson(res, 200, { success: true, checkpointId, decision: body.decision });
+      } catch (err) {
+        if (err instanceof HttpBodyError) {
+          this.sendJson(res, err.statusCode, { error: err.message });
+        } else {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       return;
     }
 
@@ -280,7 +468,6 @@ export class DashboardServer {
           typeof body.initial_message === 'string' && body.initial_message.trim()
             ? body.initial_message.trim()
             : undefined;
-        // If user typed a multi-word task phrase into the Name field and left Initial Task blank, run it as the task
         if (!initialMsg && rawName && rawName.includes(' ')) {
           initialMsg = rawName;
         }
@@ -317,7 +504,11 @@ export class DashboardServer {
         });
         this.sendJson(res, 200, result);
       } catch (err) {
-        this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        if (err instanceof HttpBodyError) {
+          this.sendJson(res, err.statusCode, { error: err.message });
+        } else {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       return;
     }
@@ -340,8 +531,12 @@ export class DashboardServer {
         this.sendJson(res, 400, { error: 'SessionManager not available' });
         return;
       }
+      const sessionId = decodeRouteParam(sessionMsgMatch[1]);
+      if (!sessionId) {
+        this.sendJson(res, 400, { error: 'Invalid session ID encoding' });
+        return;
+      }
       try {
-        const sessionId = sessionMsgMatch[1];
         const body = await this.readJsonBody(req);
         const content = typeof body.content === 'string' ? body.content.trim() : '';
         if (!content) {
@@ -356,7 +551,11 @@ export class DashboardServer {
         });
         this.sendJson(res, 200, result);
       } catch (err) {
-        this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        if (err instanceof HttpBodyError) {
+          this.sendJson(res, err.statusCode, { error: err.message });
+        } else {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       return;
     }
@@ -368,8 +567,12 @@ export class DashboardServer {
         this.sendJson(res, 400, { error: 'SessionManager not available' });
         return;
       }
+      const sessionId = decodeRouteParam(sessionActionMatch[1]);
+      if (!sessionId) {
+        this.sendJson(res, 400, { error: 'Invalid session ID encoding' });
+        return;
+      }
       try {
-        const sessionId = sessionActionMatch[1];
         const body = await this.readJsonBody(req);
         const action = String(body.action ?? '');
         if (action === 'pause') {
@@ -384,7 +587,11 @@ export class DashboardServer {
         }
         this.sendJson(res, 200, { success: true, sessionId, action });
       } catch (err) {
-        this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        if (err instanceof HttpBodyError) {
+          this.sendJson(res, err.statusCode, { error: err.message });
+        } else {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       return;
     }
@@ -392,10 +599,18 @@ export class DashboardServer {
     // GET /api/sessions/:id
     const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (sessionMatch && method === 'GET') {
-      const sessionId = sessionMatch[1];
+      const sessionId = decodeRouteParam(sessionMatch[1]);
+      if (!sessionId) {
+        this.sendJson(res, 400, { error: 'Invalid session ID encoding' });
+        return;
+      }
       const data = this.sessionManager
         ? await this.sessionManager.getSessionTranscript(sessionId)
         : { session: await this.storage.getSession(sessionId), messages: [], inbox: [] };
+      if (!data.session) {
+        this.sendJson(res, 404, { error: 'Session not found' });
+        return;
+      }
       this.sendJson(res, 200, data);
       return;
     }
@@ -403,7 +618,11 @@ export class DashboardServer {
     // GET /api/sessions/:id/inbox
     const sessionInboxMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/inbox$/);
     if (sessionInboxMatch && method === 'GET') {
-      const sessionId = sessionInboxMatch[1];
+      const sessionId = decodeRouteParam(sessionInboxMatch[1]);
+      if (!sessionId) {
+        this.sendJson(res, 400, { error: 'Invalid session ID encoding' });
+        return;
+      }
       const unreadOnly = url.searchParams.get('unread') === 'true';
       const messages = await this.storage.getInboxMessages(sessionId, unreadOnly);
       this.sendJson(res, 200, { sessionId, messages });
@@ -412,10 +631,7 @@ export class DashboardServer {
 
     // GET /api/config
     if (pathname === '/api/config' && method === 'GET') {
-      const sanitized = structuredClone(this.config);
-      for (const p of Object.values(sanitized.inference.providers)) {
-        if (p.api_key_env) p.api_key_env = '***';
-      }
+      const sanitized = sanitizeConfigForExport(this.config);
       this.sendJson(res, 200, { config: sanitized });
       return;
     }
@@ -425,17 +641,27 @@ export class DashboardServer {
 
   private isAllowedHost(hostHeader: string | undefined): boolean {
     if (!hostHeader) return false;
-    const host = hostHeader.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    const match = hostHeader.match(/^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/);
+    if (!match) return false;
+    const host = match[1].replace(/^\[|\]$/g, '').toLowerCase();
+    const portStr = match[2];
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1') {
+      return false;
+    }
+    if (portStr !== undefined && Number(portStr) !== this.listeningPort) {
+      return false;
+    }
+    return true;
   }
 
   private isAllowedOrigin(origin: string): boolean {
     try {
       const u = new URL(origin);
+      const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
       return (
         (u.protocol === 'http:' || u.protocol === 'https:') &&
         this.isAllowedHost(u.host) &&
-        Number(u.port || (u.protocol === 'https:' ? 443 : 80)) === this.port
+        port === this.listeningPort
       );
     } catch {
       return false;
@@ -448,33 +674,67 @@ export class DashboardServer {
   }
 
   private async readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-    const MAX_BODY = 1024 * 1024;
     return new Promise((resolve, reject) => {
-      let body = '';
-      req.on('data', (chunk) => {
-        body += chunk;
-        if (body.length > MAX_BODY) {
-          reject(new Error('Request body too large'));
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let rejected = false;
+
+      req.on('data', (chunk: Buffer) => {
+        if (rejected) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_JSON_BODY_BYTES) {
+          rejected = true;
+          reject(new HttpBodyError(413, 'Request body too large'));
           req.destroy();
+          return;
         }
+        chunks.push(chunk);
       });
+
       req.on('end', () => {
+        if (rejected) return;
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        if (!raw) {
+          resolve({});
+          return;
+        }
         try {
-          resolve(body ? JSON.parse(body) : {});
-        } catch (err) {
-          reject(err);
+          const parsed: unknown = JSON.parse(raw);
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            reject(new HttpBodyError(400, 'Request body must be a JSON object'));
+            return;
+          }
+          resolve(parsed as Record<string, unknown>);
+        } catch {
+          reject(new HttpBodyError(400, 'Invalid JSON request body'));
         }
       });
-      req.on('error', reject);
+
+      req.on('error', (err) => {
+        if (!rejected) reject(err);
+      });
     });
   }
 
   private broadcastSse(event: DashboardEvent): void {
     const payload = `data: ${JSON.stringify(event)}\n\n`;
     for (const client of this.sseClients) {
+      if (client.destroyed || client.writableEnded) {
+        this.sseClients.delete(client);
+        continue;
+      }
+      if (client.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+        this.sseClients.delete(client);
+        continue;
+      }
       try {
         client.write(payload);
-      } catch (err) {
+      } catch {
         this.sseClients.delete(client);
       }
     }

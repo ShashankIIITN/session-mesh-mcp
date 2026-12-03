@@ -1,3 +1,5 @@
+import type { ModelTier, SafetyMode } from '../config/schema.js';
+
 // ── Job Types ──────────────────────────────────────────────────────
 
 export type JobStatus =
@@ -13,7 +15,7 @@ export interface JobDefinition {
   mode: 'swarm' | 'interactive' | 'pipeline';
   pipeline_name?: string;
   workspace_path?: string;
-  safety_mode: 'autonomous' | 'semi-autonomous' | 'safe';
+  safety_mode: SafetyMode;
   config?: Record<string, unknown>;
 }
 
@@ -23,7 +25,7 @@ export interface JobRecord {
   mode: 'swarm' | 'interactive' | 'pipeline';
   pipeline_name?: string;
   workspace_path?: string;
-  safety_mode: string;
+  safety_mode: SafetyMode | string;
   status: JobStatus;
   progress: number;
   current_step?: string;
@@ -40,6 +42,7 @@ export interface MessageRecord {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   tool_calls?: unknown[];
+  tool_call_id?: string;
   timestamp: string;
 }
 
@@ -111,8 +114,15 @@ export interface StorageAdapter {
     sessionId: string,
     status: SessionStatus,
     updates?: Partial<
-      Pick<SessionRecord, 'total_tool_calls' | 'iterations' | 'last_error' | 'safety_mode'>
-    >,
+      Pick<
+        SessionRecord,
+        | 'total_tool_calls'
+        | 'iterations'
+        | 'safety_mode'
+        | 'context_tokens_used'
+        | 'context_firewall_saved_tokens'
+      >
+    > & { last_error?: string | null },
   ): Promise<void>;
   terminateSession(sessionId: string): Promise<void>;
 
@@ -123,6 +133,7 @@ export interface StorageAdapter {
     recipientSessionId: string,
     unreadOnly?: boolean,
   ): Promise<InboxMessageRecord[]>;
+  claimUnreadInboxMessages(recipientSessionId: string): Promise<InboxMessageRecord[]>;
   markInboxMessageRead(messageId: string): Promise<void>;
 }
 
@@ -147,7 +158,13 @@ export interface SessionRecord {
   status: SessionStatus;
   system_prompt?: string;
   workspace_path?: string;
-  safety_mode?: string;
+  safety_mode?: SafetyMode;
+  depth?: number;
+  tier?: ModelTier;
+  allowed_tools?: string[];
+  max_iterations?: number;
+  context_tokens_used?: number;
+  context_firewall_saved_tokens?: number;
   total_tool_calls: number;
   iterations: number;
   last_error?: string;
@@ -164,4 +181,3 @@ export interface InboxMessageRecord {
   read: boolean;
   created_at: string;
 }
-

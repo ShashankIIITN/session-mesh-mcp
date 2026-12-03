@@ -10,27 +10,28 @@ import type {
 import type { ProviderRegistry } from '../inference/provider-registry.js';
 import type { BuiltinToolRegistry } from '../builtin-tools/tool-registry.js';
 import { PolicyEngine } from '../orchestrator/policy-engine.js';
-import type { OrchestratorConfig, ModelTier } from '../config/schema.js';
+import type { OrchestratorConfig, ModelTier, SafetyMode } from '../config/schema.js';
+import type { ChatMessage } from '../inference/types.js';
 import type { SubagentTool, ToolContext } from '../builtin-tools/types.js';
 import { eventBus, type DashboardEvent } from '../dashboard/events.js';
 
 const logger = createLogger('session-manager');
 
+export const DEFAULT_PARENT_SESSION_ID = 'parent-session';
 const MAX_SESSION_DEPTH = 3;
+const MAX_WAIT_TIMEOUT_MS = 600_000;
 
 export interface InvokeSessionParams {
   name?: string;
   role?: string;
   system_prompt?: string;
-  /** Optional preset agent name from orchestrator.yaml or auto-discovered specialists (e.g. "researcher", "coder", "reviewer") */
   agent_preset?: string;
-  /** Cost/capability tier ("fast" for cheap exploration, "balanced" for standard coding, "heavy" for deep reasoning) */
   tier?: ModelTier;
   model?: string;
   provider?: string;
   allowed_tools?: string[];
   workspace_path?: string;
-  safety_mode?: 'autonomous' | 'semi-autonomous' | 'safe';
+  safety_mode?: SafetyMode;
   parent_session_id?: string;
   initial_message?: string;
   await_response?: boolean;
@@ -44,7 +45,7 @@ export interface SendSessionMessageParams {
   message_type?: 'text' | 'tool_result' | 'checkpoint_escalation' | 'completion' | 'broadcast';
   await_response?: boolean;
   workspace_path?: string;
-  safety_mode?: 'autonomous' | 'semi-autonomous' | 'safe';
+  safety_mode?: SafetyMode;
 }
 
 export interface MeshStats {
@@ -61,17 +62,22 @@ interface QueuedTurn {
   content: string;
   senderSessionId: string;
   context: ToolContext;
+  resolve?: (response: string) => void;
+  reject?: (err: unknown) => void;
 }
 
 interface ActiveSessionContainer {
   record: SessionRecord;
   runtime: AgentRuntime;
   workspacePath: string;
-  safetyMode: 'autonomous' | 'semi-autonomous' | 'safe';
+  safetyMode: SafetyMode;
   tier: ModelTier;
   depth: number;
+  allowedTools?: string[];
+  maxIterations: number;
   queue: QueuedTurn[];
   isProcessingQueue: boolean;
+  activeTurnAbort?: AbortController;
   lastAccessedAt: number;
 }
 
@@ -79,6 +85,8 @@ export class SessionManager {
   private static readonly MAX_ACTIVE_IDLE_SESSIONS = 100;
   private static readonly IDLE_SESSION_TTL_MS = 30 * 60 * 1000;
   private activeSessions = new Map<string, ActiveSessionContainer>();
+  private resurrectionPromises = new Map<string, Promise<ActiveSessionContainer>>();
+  private activeWaiters = new Set<{ sessionId?: string; cancel: (reason?: Error) => void }>();
   private policyEngine: PolicyEngine;
 
   constructor(
@@ -86,8 +94,9 @@ export class SessionManager {
     private providerRegistry: ProviderRegistry,
     private toolRegistry: BuiltinToolRegistry,
     private config: OrchestratorConfig,
+    policyEngine?: PolicyEngine,
   ) {
-    this.policyEngine = new PolicyEngine(config.server.security);
+    this.policyEngine = policyEngine ?? new PolicyEngine(config.server.security);
   }
 
   /**
@@ -99,7 +108,13 @@ export class SessionManager {
     const keyLower = providerKey.toLowerCase();
 
     if (providerType === 'anthropic' || keyLower.includes('claude') || keyLower === 'anthropic') {
+      if (keyLower.startsWith('agy')) {
+        if (tier === 'fast') return 'claude-sonnet-5-5-low';
+        if (tier === 'heavy') return 'claude-opus-5-5-high';
+        return providerCfg?.model || 'claude-sonnet-5-5-high';
+      }
       if (tier === 'fast') return 'claude-haiku-4-5';
+      if (tier === 'heavy') return 'claude-opus-4-6';
       return providerCfg?.model || 'claude-sonnet-4-6';
     }
 
@@ -119,18 +134,13 @@ export class SessionManager {
 
     if (providerType === 'agy' || keyLower.startsWith('agy')) {
       if (tier === 'fast') return 'gemini-3.8-flash-low';
-      if (tier === 'heavy') return 'gemini-3.1-pro-high';
+      if (tier === 'heavy') return 'gemini-4-argon-high';
       return providerCfg?.model || 'gemini-3.8-flash-high';
     }
 
     return providerCfg?.model || 'default';
   }
 
-  /**
-   * Smart resolution of provider, model, and cost tier.
-   * Supports explicit provider/model, preset defaults, cost tiers ('fast' | 'balanced' | 'heavy'),
-   * and automatic model-family to provider matching (e.g. claude-* -> agy_claude / anthropic).
-   */
   public resolveProviderAndModel(params: {
     provider?: string;
     model?: string;
@@ -143,7 +153,6 @@ export class SessionManager {
       throw new Error('No inference providers configured in orchestrator');
     }
 
-    // Validate explicit provider override up-front so invalid provider names are never silently ignored
     if (params.provider) {
       this.providerRegistry.getOrThrow(params.provider);
     }
@@ -157,7 +166,6 @@ export class SessionManager {
 
     const effectiveTier: ModelTier = params.tier ?? 'balanced';
 
-    // 1. If a tier is explicitly requested and model is not overridden, check tier mappings
     if (params.tier && !params.model) {
       const configuredTier = this.config.inference.tiers?.[params.tier];
       if (!params.provider && configuredTier) {
@@ -196,7 +204,6 @@ export class SessionManager {
         return { providerKey: heavyProvider, effectiveModel: heavyModel, effectiveTier: 'heavy' };
       }
 
-      // 'balanced' tier
       const balancedProvider = findProvider(params.provider, 'agy', 'gemini', 'openai', providerNames[0])!;
       const balancedModel =
         params.provider && configuredTier?.provider === params.provider
@@ -205,11 +212,9 @@ export class SessionManager {
       return { providerKey: balancedProvider, effectiveModel: balancedModel, effectiveTier: 'balanced' };
     }
 
-    // 2. Explicit model or preset model
     const requestedModel = params.model ?? params.presetModel;
     let providerKey = findProvider(params.provider, params.presetProvider);
 
-    // Auto-match provider by model name family when provider wasn't explicitly set
     if (!params.provider && requestedModel) {
       const lowerModel = requestedModel.toLowerCase();
       if (lowerModel.includes('claude') || lowerModel.includes('sonnet') || lowerModel.includes('opus') || lowerModel.includes('haiku')) {
@@ -228,7 +233,6 @@ export class SessionManager {
     const configuredModel = this.config.inference.providers[providerKey]?.model;
     const effectiveModel = requestedModel ?? configuredModel ?? 'default';
 
-    // Infer tier for telemetry if not explicitly given
     const lower = effectiveModel.toLowerCase();
     const inferredTier: ModelTier = params.tier
       ? params.tier
@@ -241,10 +245,78 @@ export class SessionManager {
     return { providerKey, effectiveModel, effectiveTier: inferredTier };
   }
 
-  /**
-   * Invoke a new independent session with its own isolated context window,
-   * custom model or cost tier, bilateral inbox, and recursive sub-session capability.
-   */
+  private async resolveParentInfo(parentSessionId: string): Promise<{
+    depth: number;
+    workspacePath?: string;
+    safetyMode?: SafetyMode;
+    allowedTools?: string[];
+  }> {
+    const active = this.activeSessions.get(parentSessionId);
+    if (active) {
+      return {
+        depth: active.depth + 1,
+        workspacePath: active.workspacePath,
+        safetyMode: active.safetyMode,
+        allowedTools: active.allowedTools,
+      };
+    }
+
+    if (parentSessionId === DEFAULT_PARENT_SESSION_ID || parentSessionId === 'root') {
+      return { depth: 0 };
+    }
+
+    const record = await this.storage.getSession(parentSessionId);
+    if (!record || record.provider === 'host') {
+      return { depth: 0 };
+    }
+
+    const parentDepth =
+      typeof record.depth === 'number' && record.depth >= 0
+        ? record.depth
+        : await this.computeDbDepth(parentSessionId);
+
+    return {
+      depth: parentDepth + 1,
+      workspacePath: record.workspace_path,
+      safetyMode: record.safety_mode,
+      allowedTools: record.allowed_tools,
+    };
+  }
+
+  private async computeDbDepth(sessionId: string): Promise<number> {
+    const all = await this.storage.listSessions();
+    const byId = new Map(all.map((s) => [s.id, s]));
+    let curr = byId.get(sessionId);
+    let d = 0;
+    const seen = new Set<string>();
+    while (curr?.parent_session_id && !seen.has(curr.id)) {
+      seen.add(curr.id);
+      const parent = byId.get(curr.parent_session_id);
+      if (!parent || parent.provider === 'host') break;
+      d++;
+      curr = parent;
+    }
+    return d;
+  }
+
+  private buildToolsForSession(
+    sessionId: string,
+    depth: number,
+    allowedTools?: string[],
+  ): SubagentTool[] {
+    const baseTools =
+      allowedTools !== undefined
+        ? this.toolRegistry.getByNames(allowedTools)
+        : this.toolRegistry.list();
+
+    const allowRecursiveSpawn =
+      depth < MAX_SESSION_DEPTH &&
+      (allowedTools === undefined || allowedTools.includes('mesh_invoke_session'));
+
+    const meshTools = this.createMeshToolsForSession(sessionId, depth, allowRecursiveSpawn);
+    return [...baseTools, ...meshTools];
+  }
+
   async invokeSession(params: InvokeSessionParams): Promise<{
     session_id: string;
     name: string;
@@ -260,9 +332,9 @@ export class SessionManager {
     context_firewall_saved_tokens?: number;
     message: string;
   }> {
-    const parentSessionId = params.parent_session_id ?? 'root';
-    const parentContainer = this.activeSessions.get(parentSessionId);
-    const depth = parentContainer ? parentContainer.depth + 1 : 0;
+    const parentSessionId = params.parent_session_id ?? DEFAULT_PARENT_SESSION_ID;
+    const parentInfo = await this.resolveParentInfo(parentSessionId);
+    const depth = parentInfo.depth;
 
     if (depth > MAX_SESSION_DEPTH) {
       throw new Error(
@@ -270,7 +342,6 @@ export class SessionManager {
       );
     }
 
-    // Resolve optional preset persona from config.agents
     const preset = params.agent_preset ? this.config.agents[params.agent_preset] : undefined;
     if (params.agent_preset && !preset) {
       const available = Object.keys(this.config.agents).join(', ');
@@ -284,14 +355,12 @@ export class SessionManager {
       preset?.system_prompt ??
       `You are ${name} (${role}). Operate within your isolated context window and return a concise, high-signal result.`;
 
-    const workspacePath = params.workspace_path ?? parentContainer?.workspacePath ?? './';
-    const safetyMode = this.policyEngine.getEffectiveSafetyMode(
-      params.safety_mode ?? parentContainer?.safetyMode,
-    );
+    const workspacePath = params.workspace_path ?? parentInfo.workspacePath ?? './';
+    this.policyEngine.validateWorkspace(workspacePath);
 
-    if (params.workspace_path) {
-      this.policyEngine.validateWorkspace(params.workspace_path);
-    }
+    const safetyMode = this.policyEngine.getEffectiveSafetyMode(
+      params.safety_mode ?? parentInfo.safetyMode,
+    );
 
     const { providerKey, effectiveModel, effectiveTier } = this.resolveProviderAndModel({
       provider: params.provider,
@@ -303,7 +372,19 @@ export class SessionManager {
 
     const llmProvider = this.providerRegistry.getOrThrow(providerKey);
 
-    // Persist session to SQLite
+    // Intersect child allowed_tools with parent's restrictions so children never widen permissions
+    const requestedFilter = params.allowed_tools ?? (preset?.tools?.length ? preset.tools : undefined);
+    let effectiveAllowedTools: string[] | undefined;
+    if (parentInfo.allowedTools !== undefined) {
+      effectiveAllowedTools = requestedFilter
+        ? requestedFilter.filter((t) => parentInfo.allowedTools!.includes(t))
+        : [...parentInfo.allowedTools];
+    } else if (requestedFilter !== undefined) {
+      effectiveAllowedTools = [...requestedFilter];
+    }
+
+    const maxIterations = params.max_iterations ?? 20;
+
     const sessionId = await this.storage.createSession({
       parent_session_id: parentSessionId,
       name,
@@ -314,17 +395,13 @@ export class SessionManager {
       system_prompt: systemPrompt,
       workspace_path: workspacePath,
       safety_mode: safetyMode,
+      depth,
+      tier: effectiveTier,
+      allowed_tools: effectiveAllowedTools,
+      max_iterations: maxIterations,
     });
 
-    // Assemble toolset for the session:
-    const toolFilter = params.allowed_tools ?? (preset?.tools?.length ? preset.tools : undefined);
-    const baseTools = toolFilter
-      ? this.toolRegistry.getByNames(toolFilter)
-      : this.toolRegistry.list();
-
-    // Attach peer-to-peer & recursive sub-session mesh tools
-    const meshTools = this.createMeshToolsForSession(sessionId, depth);
-    const allTools = [...baseTools, ...meshTools];
+    const allTools = this.buildToolsForSession(sessionId, depth, effectiveAllowedTools);
 
     const agentConfig: AgentConfig = {
       id: sessionId,
@@ -333,7 +410,7 @@ export class SessionManager {
       systemPrompt,
       provider: llmProvider,
       tools: allTools,
-      maxIterations: params.max_iterations ?? 20,
+      maxIterations,
       model: effectiveModel !== 'default' ? effectiveModel : undefined,
     };
 
@@ -350,6 +427,12 @@ export class SessionManager {
       system_prompt: systemPrompt,
       workspace_path: workspacePath,
       safety_mode: safetyMode,
+      depth,
+      tier: effectiveTier,
+      allowed_tools: effectiveAllowedTools,
+      max_iterations: maxIterations,
+      context_tokens_used: 0,
+      context_firewall_saved_tokens: 0,
       total_tool_calls: 0,
       iterations: 0,
       created_at: new Date().toISOString(),
@@ -363,6 +446,8 @@ export class SessionManager {
       safetyMode,
       tier: effectiveTier,
       depth,
+      allowedTools: effectiveAllowedTools,
+      maxIterations,
       queue: [],
       isProcessingQueue: false,
       lastAccessedAt: Date.now(),
@@ -375,7 +460,6 @@ export class SessionManager {
       'Session spawned into mesh with isolated context window',
     );
 
-    // Handle initial task if provided
     if (params.initial_message) {
       await this.storage.sendInboxMessage({
         sender_session_id: parentSessionId,
@@ -385,14 +469,15 @@ export class SessionManager {
       });
 
       if (params.await_response) {
-        logger.debug({ sessionId }, 'Awaiting synchronous response for initial message');
-        const response = await this.executeTurn(sessionId, params.initial_message, parentSessionId);
+        logger.debug({ sessionId }, 'Awaiting serialized response for initial message');
+        const response = await this.enqueueAndAwaitTurn(sessionId, params.initial_message, parentSessionId);
         const state = runtime.getState();
+        const resultStatus: SessionStatus = container.record.status === 'error' ? 'error' : 'completed';
         return {
           session_id: sessionId,
           name,
           role,
-          status: 'completed',
+          status: resultStatus,
           provider: providerKey,
           model: effectiveModel,
           tier: effectiveTier,
@@ -401,10 +486,12 @@ export class SessionManager {
           response,
           context_tokens_used: state.contextTokensUsed,
           context_firewall_saved_tokens: state.contextFirewallSavedTokens,
-          message: 'Session executed initial task in isolated context and returned response.',
+          message:
+            resultStatus === 'error'
+              ? 'Session execution finished with an error.'
+              : 'Session executed initial task in isolated context and returned response.',
         };
       } else {
-        // Asynchronous background execution
         this.enqueueTurn(sessionId, params.initial_message, parentSessionId);
         return {
           session_id: sessionId,
@@ -436,10 +523,6 @@ export class SessionManager {
     };
   }
 
-  /**
-   * Fan out multiple independent tasks across separate isolated context windows in parallel.
-   * Each task can use its own model or cost tier ('fast' | 'balanced' | 'heavy').
-   */
   async invokeSessionsParallel(params: {
     sessions: InvokeSessionParams[];
     parent_session_id?: string;
@@ -447,6 +530,8 @@ export class SessionManager {
   }): Promise<{
     parent_session_id: string;
     spawned_count: number;
+    succeeded_count: number;
+    failed_count: number;
     total_context_tokens_used: number;
     total_context_firewall_saved_tokens: number;
     results: Array<{
@@ -463,7 +548,7 @@ export class SessionManager {
       error?: string;
     }>;
   }> {
-    const parentId = params.parent_session_id ?? 'parent-session';
+    const parentId = params.parent_session_id ?? DEFAULT_PARENT_SESSION_ID;
     const awaitAll = params.await_all !== false;
 
     const settled = await Promise.all(
@@ -503,10 +588,13 @@ export class SessionManager {
 
     const totalUsed = settled.reduce((sum, r) => sum + (r.context_tokens_used ?? 0), 0);
     const totalSaved = settled.reduce((sum, r) => sum + (r.context_firewall_saved_tokens ?? 0), 0);
+    const failedCount = settled.filter((r) => r.status === 'error' || !r.session_id).length;
 
     return {
       parent_session_id: parentId,
       spawned_count: settled.length,
+      succeeded_count: settled.length - failedCount,
+      failed_count: failedCount,
       total_context_tokens_used: totalUsed,
       total_context_firewall_saved_tokens: totalSaved,
       results: settled,
@@ -514,42 +602,76 @@ export class SessionManager {
   }
 
   /**
-   * Event-driven wait for unread messages to arrive in a session's inbox.
-   * Eliminates busy-polling when waiting on background child sessions.
+   * Event-driven wait for unread inbox messages.
    */
   async waitForInbox(
-    sessionId = 'parent-session',
+    sessionId = DEFAULT_PARENT_SESSION_ID,
     timeoutMs = 60000,
     markAsRead = true,
   ): Promise<{ timed_out: boolean; messages: InboxMessageRecord[] }> {
-    // 1. Check if unread messages are already waiting
-    const immediate = await this.checkInbox(sessionId, true, markAsRead);
-    if (immediate.length > 0) {
-      return { timed_out: false, messages: immediate };
-    }
+    const safeTimeout = Number.isFinite(timeoutMs)
+      ? Math.max(0, Math.min(MAX_WAIT_TIMEOUT_MS, Math.floor(timeoutMs)))
+      : 60000;
 
-    // 2. Otherwise subscribe to eventBus for incoming message_logged events
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       let settled = false;
-      let timer: NodeJS.Timeout | undefined;
+      let checking = false;
 
-      const finish = async (timedOut: boolean) => {
-        if (settled) return;
-        settled = true;
-        eventBus.off('event', onEvent);
-        if (timer) clearTimeout(timer);
-        const msgs = await this.checkInbox(sessionId, true, markAsRead);
-        resolve({ timed_out: timedOut && msgs.length === 0, messages: msgs });
+      const waiterEntry = {
+        sessionId,
+        cancel: (reason?: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (reason) reject(reason);
+          else resolve({ timed_out: true, messages: [] });
+        },
       };
 
-      const onEvent = (ev: DashboardEvent) => {
-        if (ev.type === 'message_logged' && ev.jobId === sessionId) {
-          void finish(false);
+      const cleanup = () => {
+        eventBus.off('event', onEvent);
+        clearTimeout(timer);
+        this.activeWaiters.delete(waiterEntry);
+      };
+
+      const tryCheck = async (isTimeout: boolean) => {
+        if (settled) return;
+        if (checking && !isTimeout) return;
+        checking = true;
+        try {
+          const msgs = await this.checkInbox(sessionId, true, markAsRead);
+          if (settled) return;
+          if (msgs.length > 0 || isTimeout) {
+            settled = true;
+            cleanup();
+            resolve({ timed_out: isTimeout && msgs.length === 0, messages: msgs });
+          }
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
+        } finally {
+          checking = false;
         }
       };
 
+      const onEvent = (ev: DashboardEvent) => {
+        if (ev.type === 'message_logged' && ev.jobId === sessionId && ev.data?.isInbox === true) {
+          void tryCheck(false);
+        }
+      };
+
+      // Subscribe BEFORE checking the inbox so no message arriving mid-check is missed
+      this.activeWaiters.add(waiterEntry);
       eventBus.on('event', onEvent);
-      timer = setTimeout(() => void finish(true), timeoutMs);
+      const timer = setTimeout(() => {
+        void tryCheck(true);
+      }, safeTimeout);
+      timer.unref?.();
+
+      void tryCheck(false);
     });
   }
 
@@ -575,27 +697,31 @@ export class SessionManager {
     if (sess.provider === 'host') {
       return { used: 0, saved: 0 };
     }
+    if (typeof sess.context_tokens_used === 'number' && sess.context_tokens_used > 0) {
+      return {
+        used: sess.context_tokens_used,
+        saved: sess.context_firewall_saved_tokens ?? 0,
+      };
+    }
+
     const messages = await this.storage.getAgentTranscript(sess.id);
     if (messages.length === 0) {
       return { used: 0, saved: 0 };
     }
     const sysChars = sess.system_prompt?.length ?? 0;
     const msgChars = messages.reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
-    // Account for multi-turn prompt accumulation + tool overhead
     const turns = Math.max(1, messages.filter((m) => m.role === 'assistant').length);
     const used = Math.ceil((sysChars * turns + msgChars * 1.4) / 4);
-    const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
-    const returned = Math.ceil((lastAssistant?.content?.length ?? 0) / 4);
+    const assistantChars = messages
+      .filter((m) => m.role === 'assistant' && !m.tool_calls?.length)
+      .reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
+    const returned = Math.ceil(assistantChars / 4);
     const saved = Math.max(0, used - returned);
     return { used, saved };
   }
 
-  /**
-   * Compute aggregate Context Firewall & Model Tier telemetry across the mesh.
-   */
-  async getMeshStats(): Promise<MeshStats> {
-    const dbSessions = await this.storage.listSessions();
-    // Exclude synthetic host coordinator records from specialist counts
+  async getMeshStats(preloadedSessions?: SessionRecord[]): Promise<MeshStats> {
+    const dbSessions = preloadedSessions ?? (await this.storage.listSessions());
     const specialistSessions = dbSessions.filter((s) => s.provider !== 'host');
     let totalContextTokens = 0;
     let savedTokens = 0;
@@ -610,7 +736,7 @@ export class SessionManager {
         activeCount++;
       }
 
-      const tier = container ? container.tier : this.inferTierFromModel(sess.model);
+      const tier = container ? container.tier : sess.tier ?? this.inferTierFromModel(sess.model);
       tierDist[tier] = (tierDist[tier] ?? 0) + 1;
 
       const { used, saved } = await this.estimatePersistedTokens(sess);
@@ -639,9 +765,6 @@ export class SessionManager {
     };
   }
 
-  /**
-   * Send a message to an active agent session in the mesh.
-   */
   async sendSessionMessage(params: SendSessionMessageParams): Promise<{
     success: boolean;
     target_session_id: string;
@@ -652,7 +775,7 @@ export class SessionManager {
     dispatched?: boolean;
     status: SessionStatus;
   }> {
-    const senderId = params.sender_session_id ?? 'root';
+    const senderId = params.sender_session_id ?? DEFAULT_PARENT_SESSION_ID;
     const targetSession = await this.ensureSessionActive(params.target_session_id);
 
     if (targetSession.record.status === 'terminated') {
@@ -663,7 +786,6 @@ export class SessionManager {
       throw new Error(`Target session ${params.target_session_id} is currently paused. Resume it to send messages.`);
     }
 
-    // Persist message to recipient inbox
     const messageId = await this.storage.sendInboxMessage({
       sender_session_id: senderId,
       recipient_session_id: params.target_session_id,
@@ -672,10 +794,10 @@ export class SessionManager {
     });
 
     if (params.await_response) {
-      const response = await this.executeTurn(params.target_session_id, params.content, senderId);
+      const response = await this.enqueueAndAwaitTurn(params.target_session_id, params.content, senderId);
       const state = targetSession.runtime.getState();
       return {
-        success: true,
+        success: targetSession.record.status !== 'error',
         target_session_id: params.target_session_id,
         message_id: messageId,
         response,
@@ -695,14 +817,14 @@ export class SessionManager {
     }
   }
 
-  /**
-   * Check inbox for messages delivered to a session.
-   */
   async checkInbox(
-    sessionId = 'root',
+    sessionId = DEFAULT_PARENT_SESSION_ID,
     unreadOnly = true,
     markAsRead = true,
   ): Promise<InboxMessageRecord[]> {
+    if (unreadOnly && markAsRead) {
+      return this.storage.claimUnreadInboxMessages(sessionId);
+    }
     const messages = await this.storage.getInboxMessages(sessionId, unreadOnly);
     if (markAsRead && messages.length > 0) {
       for (const msg of messages) {
@@ -712,9 +834,6 @@ export class SessionManager {
     return messages;
   }
 
-  /**
-   * List sessions matching an optional parent or status filter.
-   */
   async listSessions(
     parentSessionId?: string,
     filter: 'all' | 'active' | 'my_children' = 'all',
@@ -723,6 +842,7 @@ export class SessionManager {
     const byId = new Map(allDbSessions.map((s) => [s.id, s]));
 
     const computeDepth = (s: SessionRecord): number => {
+      if (typeof s.depth === 'number' && s.depth > 0) return s.depth;
       if (s.provider === 'host' || !s.parent_session_id) return 0;
       let d = 0;
       let curr: SessionRecord | undefined = s;
@@ -746,7 +866,7 @@ export class SessionManager {
       dbSessions.map(async (sess) => {
         const active = this.activeSessions.get(sess.id);
         const { used, saved } = await this.estimatePersistedTokens(sess);
-        const tier = active ? active.tier : this.inferTierFromModel(sess.model);
+        const tier = active ? active.tier : sess.tier ?? this.inferTierFromModel(sess.model);
         const depth = active ? active.depth : computeDepth(sess);
 
         if (active) {
@@ -781,9 +901,6 @@ export class SessionManager {
     });
   }
 
-  /**
-   * Retrieve full conversation and inbox history for a session.
-   */
   async getSessionTranscript(sessionId: string): Promise<{
     session: SessionRecord | null;
     messages: MessageRecord[];
@@ -799,7 +916,7 @@ export class SessionManager {
     const inbox = await this.storage.getInboxMessages(sessionId, false);
     const active = this.activeSessions.get(sessionId);
     const { used, saved } = session ? await this.estimatePersistedTokens(session) : { used: 0, saved: 0 };
-    const tier = active ? active.tier : this.inferTierFromModel(session?.model);
+    const tier = active ? active.tier : session?.tier ?? this.inferTierFromModel(session?.model);
     return {
       session,
       messages,
@@ -814,40 +931,55 @@ export class SessionManager {
     };
   }
 
-  /**
-   * Pause execution of a session.
-   */
   async pauseSession(sessionId: string): Promise<void> {
     const container = this.activeSessions.get(sessionId);
+    const record = container?.record ?? (await this.storage.getSession(sessionId));
+    if (!record) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    if (record.status === 'terminated') {
+      throw new Error(`Cannot pause terminated session: ${sessionId}`);
+    }
+
     if (container) {
       container.record.status = 'paused';
       container.runtime.setStatus('paused');
+      container.activeTurnAbort?.abort();
     }
     await this.storage.updateSessionStatus(sessionId, 'paused');
     logger.info({ sessionId }, 'Session paused');
   }
 
-  /**
-   * Resume a paused session and drain any pending queue.
-   */
-  async resumeSession(sessionId: string): Promise<void> {
+  async resumeSession(sessionId: string): Promise<{ status: SessionStatus }> {
     const container = this.activeSessions.get(sessionId);
+    const record = container?.record ?? (await this.storage.getSession(sessionId));
+    if (!record) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    if (record.status === 'terminated') {
+      throw new Error(`Cannot resume terminated session: ${sessionId}`);
+    }
+    if (record.status !== 'paused') {
+      throw new Error(`Session ${sessionId} is not paused (current status: ${record.status})`);
+    }
+
+    await this.storage.updateSessionStatus(sessionId, 'idle');
+
+    let resultingStatus: SessionStatus = 'idle';
     if (container) {
       container.record.status = 'idle';
       container.runtime.setStatus('idle');
+      if (container.queue.length > 0) {
+        resultingStatus = 'running';
+      }
       this.drainQueue(sessionId).catch((err) => {
         logger.error({ error: err, sessionId }, 'Error draining queue on resume');
       });
     }
-    await this.storage.updateSessionStatus(sessionId, 'idle');
     logger.info({ sessionId }, 'Session resumed');
+    return { status: resultingStatus };
   }
 
-  /**
-   * Evict idle or errored session containers that have exceeded the TTL or LRU cap.
-   * Running, paused, or queued sessions are never evicted, and evicted idle sessions
-   * are transparently rehydrated from SQLite via `ensureSessionActive` when needed.
-   */
   public pruneInactiveSessions(
     maxIdleSessions = SessionManager.MAX_ACTIVE_IDLE_SESSIONS,
     idleTtlMs = SessionManager.IDLE_SESSION_TTL_MS,
@@ -886,39 +1018,64 @@ export class SessionManager {
     return evicted;
   }
 
-  /**
-   * Terminate a session.
-   */
   async terminateSession(sessionId: string): Promise<void> {
     const container = this.activeSessions.get(sessionId);
-    const providerName = container?.record.provider ?? (await this.storage.getSession(sessionId))?.provider;
-    if (providerName) {
+    const dbRecord = container?.record ?? (await this.storage.getSession(sessionId));
+    if (!dbRecord) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+
+    const providerName = dbRecord.provider;
+    if (providerName && providerName !== 'host') {
       this.providerRegistry.get(providerName)?.clearSessionState?.(sessionId);
     }
+
     if (container) {
       container.record.status = 'terminated';
       container.runtime.setStatus('terminated');
-      container.queue = [];
+      container.activeTurnAbort?.abort();
+      const pending = container.queue.splice(0);
+      for (const item of pending) {
+        item.reject?.(new Error(`Session ${sessionId} was terminated`));
+      }
       this.activeSessions.delete(sessionId);
     }
+
+    for (const waiter of this.activeWaiters) {
+      if (waiter.sessionId === sessionId) {
+        waiter.cancel();
+      }
+    }
+
     await this.storage.terminateSession(sessionId);
     logger.info({ sessionId }, 'Session terminated');
   }
 
-  /**
-   * Broadcast an instruction or directive to multiple sessions.
-   */
   async broadcastMessage(params: {
     content: string;
     sender_session_id?: string;
     parent_session_id?: string;
   }): Promise<{ broadcast_count: number; delivered_sessions: string[] }> {
-    const senderId = params.sender_session_id ?? 'root';
+    const senderId = params.sender_session_id ?? DEFAULT_PARENT_SESSION_ID;
     const sessions = await this.storage.listSessions(params.parent_session_id);
     const delivered: string[] = [];
 
     for (const sess of sessions) {
-      if (sess.id === senderId || sess.status === 'terminated') continue;
+      if (
+        sess.provider === 'host' ||
+        sess.id === senderId ||
+        sess.status === 'terminated' ||
+        sess.status === 'paused'
+      ) {
+        continue;
+      }
+
+      try {
+        await this.ensureSessionActive(sess.id);
+      } catch (err) {
+        logger.warn({ sessionId: sess.id, error: err }, 'Skipping broadcast to unrehydratable session');
+        continue;
+      }
 
       await this.storage.sendInboxMessage({
         sender_session_id: senderId,
@@ -934,14 +1091,11 @@ export class SessionManager {
     return { broadcast_count: delivered.length, delivered_sessions: delivered };
   }
 
-  /**
-   * Emergency terminate all active sessions.
-   */
   async killAllSessions(parentSessionId?: string): Promise<{ terminated_count: number }> {
     const sessions = await this.storage.listSessions(parentSessionId);
     let count = 0;
     for (const sess of sessions) {
-      if (sess.status !== 'terminated') {
+      if (sess.provider !== 'host' && sess.status !== 'terminated') {
         await this.terminateSession(sess.id);
         count++;
       }
@@ -949,11 +1103,34 @@ export class SessionManager {
     return { terminated_count: count };
   }
 
+  async shutdown(): Promise<void> {
+    for (const waiter of Array.from(this.activeWaiters)) {
+      waiter.cancel();
+    }
+    for (const container of this.activeSessions.values()) {
+      container.activeTurnAbort?.abort();
+      const pending = container.queue.splice(0);
+      for (const item of pending) {
+        item.reject?.(new Error('Server shutting down'));
+      }
+    }
+    this.activeSessions.clear();
+  }
+
   // ── Internal Queue & Execution ──────────────────────────────────
 
-  private enqueueTurn(sessionId: string, content: string, senderSessionId: string): void {
+  private enqueueTurn(
+    sessionId: string,
+    content: string,
+    senderSessionId: string,
+    resolve?: (response: string) => void,
+    reject?: (err: unknown) => void,
+  ): void {
     const container = this.activeSessions.get(sessionId);
-    if (!container) return;
+    if (!container) {
+      reject?.(new Error(`Active session container not found: ${sessionId}`));
+      return;
+    }
 
     const context: ToolContext = {
       workspace_path: container.workspacePath,
@@ -962,9 +1139,19 @@ export class SessionManager {
       agent_id: sessionId,
     };
 
-    container.queue.push({ content, senderSessionId, context });
+    container.queue.push({ content, senderSessionId, context, resolve, reject });
     this.drainQueue(sessionId).catch((err) => {
       logger.error({ error: err, sessionId }, 'Error during background turn execution');
+    });
+  }
+
+  private enqueueAndAwaitTurn(
+    sessionId: string,
+    content: string,
+    senderSessionId: string,
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      this.enqueueTurn(sessionId, content, senderSessionId, resolve, reject);
     });
   }
 
@@ -984,7 +1171,16 @@ export class SessionManager {
     try {
       while (container.queue.length > 0 && !isSessionBlocked()) {
         const item = container.queue.shift()!;
-        await this.executeTurn(sessionId, item.content, item.senderSessionId);
+        try {
+          const result = await this.executeTurn(sessionId, item.content, item.senderSessionId);
+          item.resolve?.(result);
+        } catch (err) {
+          if (item.reject) {
+            item.reject(err);
+          } else {
+            logger.error({ error: err, sessionId }, 'Queued turn failed');
+          }
+        }
       }
     } finally {
       container.isProcessingQueue = false;
@@ -1003,9 +1199,17 @@ export class SessionManager {
     const container = this.activeSessions.get(sessionId);
     if (!container) throw new Error(`Active session container not found: ${sessionId}`);
 
+    if (container.record.status === 'terminated') {
+      throw new Error(`Session ${sessionId} is terminated`);
+    }
+    if (container.record.status === 'paused') {
+      throw new Error(`Session ${sessionId} is paused`);
+    }
+
+    const abortController = new AbortController();
+    container.activeTurnAbort = abortController;
     container.lastAccessedAt = Date.now();
     container.record.status = 'running';
-    container.runtime.setStatus('running');
     await this.storage.updateSessionStatus(sessionId, 'running');
 
     const context: ToolContext = {
@@ -1013,6 +1217,7 @@ export class SessionManager {
       safety_mode: container.safetyMode,
       job_id: sessionId,
       agent_id: sessionId,
+      signal: abortController.signal,
     };
 
     try {
@@ -1021,26 +1226,34 @@ export class SessionManager {
         context,
         this.storage,
         sessionId,
+        abortController.signal,
       );
+
+      // If paused or terminated while turn was in flight, do not overwrite status or deliver reply
+      const currentStatus = container.record.status as SessionStatus;
+      if (currentStatus === 'terminated' || currentStatus === 'paused') {
+        return response;
+      }
 
       const state = container.runtime.getState();
       const finalStatus: SessionStatus = state.status === 'error' ? 'error' : 'idle';
       container.record.total_tool_calls = state.totalToolCalls;
       container.record.iterations = state.iterations;
       container.record.status = finalStatus;
+      container.record.context_tokens_used = state.contextTokensUsed;
+      container.record.context_firewall_saved_tokens = state.contextFirewallSavedTokens;
       container.lastAccessedAt = Date.now();
-      if (state.lastError) {
-        container.record.last_error = state.lastError;
-      }
+      container.record.last_error = state.lastError;
       container.runtime.setStatus(finalStatus);
 
       await this.storage.updateSessionStatus(sessionId, finalStatus, {
         total_tool_calls: state.totalToolCalls,
         iterations: state.iterations,
-        last_error: state.lastError,
+        last_error: state.lastError ?? null,
+        context_tokens_used: state.contextTokensUsed,
+        context_firewall_saved_tokens: state.contextFirewallSavedTokens,
       });
 
-      // Deliver reply to sender's inbox
       await this.storage.sendInboxMessage({
         sender_session_id: sessionId,
         recipient_session_id: senderSessionId,
@@ -1051,26 +1264,34 @@ export class SessionManager {
       logger.info({ sessionId, senderSessionId }, 'Session turn finished, reply deposited in inbox');
       return response;
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      container.record.status = 'error';
-      container.record.last_error = errorMsg;
-      container.lastAccessedAt = Date.now();
-      container.runtime.setStatus('error');
+      const currentStatus = container.record.status as SessionStatus;
+      if (currentStatus !== 'terminated' && currentStatus !== 'paused') {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        container.record.status = 'error';
+        container.record.last_error = errorMsg;
+        container.lastAccessedAt = Date.now();
+        container.runtime.setStatus('error');
 
-      await this.storage.updateSessionStatus(sessionId, 'error', {
-        last_error: errorMsg,
-      });
-
-      // Send error notification to sender inbox
-      await this.storage.sendInboxMessage({
-        sender_session_id: sessionId,
-        recipient_session_id: senderSessionId,
-        content: `Session ${sessionId} error: ${errorMsg}`,
-        message_type: 'text',
-      });
+        try {
+          await this.storage.updateSessionStatus(sessionId, 'error', {
+            last_error: errorMsg,
+          });
+          await this.storage.sendInboxMessage({
+            sender_session_id: sessionId,
+            recipient_session_id: senderSessionId,
+            content: `Session ${sessionId} error: ${errorMsg}`,
+            message_type: 'text',
+          });
+        } catch (storageErr) {
+          logger.warn({ error: storageErr, sessionId }, 'Failed to persist turn error state');
+        }
+      }
 
       throw err;
     } finally {
+      if (container.activeTurnAbort === abortController) {
+        container.activeTurnAbort = undefined;
+      }
       this.pruneInactiveSessions();
     }
   }
@@ -1082,60 +1303,97 @@ export class SessionManager {
       return existing;
     }
 
-    // Attempt resurrection from DB
-    const record = await this.storage.getSession(sessionId);
-    if (!record) {
-      throw new Error(`Session not found: ${sessionId}`);
+    const inflight = this.resurrectionPromises.get(sessionId);
+    if (inflight) {
+      return inflight;
     }
 
-    const provider = this.providerRegistry.getOrThrow(record.provider);
-    const baseTools = this.toolRegistry.list();
-    const meshTools = this.createMeshToolsForSession(sessionId, 1);
+    const promise = (async (): Promise<ActiveSessionContainer> => {
+      const record = await this.storage.getSession(sessionId);
+      if (!record) {
+        throw new Error(`Session not found: ${sessionId}`);
+      }
+      if (record.provider === 'host') {
+        throw new Error(`Cannot execute turns on synthetic host coordinator session: ${sessionId}`);
+      }
+      if (record.status === 'terminated') {
+        throw new Error(`Target session ${sessionId} is terminated`);
+      }
 
-    const runtime = new AgentRuntime({
-      id: sessionId,
-      name: record.name,
-      role: record.role,
-      systemPrompt: record.system_prompt ?? '',
-      provider,
-      tools: [...baseTools, ...meshTools],
-      maxIterations: 20,
-      model: record.model && record.model !== 'default' ? record.model : undefined,
-    });
+      const provider = this.providerRegistry.getOrThrow(record.provider);
+      const depth =
+        typeof record.depth === 'number' && record.depth >= 0
+          ? record.depth
+          : await this.computeDbDepth(sessionId);
+      const tier = record.tier ?? this.inferTierFromModel(record.model);
+      const maxIterations = record.max_iterations ?? 20;
+      const allTools = this.buildToolsForSession(sessionId, depth, record.allowed_tools);
 
-    // Hydrate prior conversation history from SQLite so resurrected sessions keep their memory
-    const savedTranscript = await this.storage.getAgentTranscript(sessionId, sessionId);
-    if (savedTranscript.length > 0) {
-      runtime.loadMessages(
-        savedTranscript.map((m) => ({
+      const runtime = new AgentRuntime({
+        id: sessionId,
+        name: record.name,
+        role: record.role,
+        systemPrompt: record.system_prompt ?? '',
+        provider,
+        tools: allTools,
+        maxIterations,
+        model: record.model && record.model !== 'default' ? record.model : undefined,
+      });
+
+      const savedTranscript = await this.storage.getAgentTranscript(sessionId, sessionId);
+      if (savedTranscript.length > 0) {
+        const hydrated: ChatMessage[] = savedTranscript.map((m) => ({
           role: m.role,
           content: m.content,
-        })),
-      );
+          tool_calls: m.tool_calls as ChatMessage['tool_calls'],
+          tool_call_id: m.tool_call_id,
+        }));
+        runtime.loadMessages(hydrated);
+      }
+
+      runtime.restoreMetrics({
+        iterations: record.iterations,
+        totalToolCalls: record.total_tool_calls,
+        contextTokensUsed: record.context_tokens_used,
+        contextFirewallSavedTokens: record.context_firewall_saved_tokens,
+      });
+
+      if (record.status === 'paused') {
+        runtime.setStatus('paused');
+      }
+
+      const container: ActiveSessionContainer = {
+        record,
+        runtime,
+        workspacePath: record.workspace_path ?? './',
+        safetyMode: (record.safety_mode as SafetyMode) ?? 'semi-autonomous',
+        tier,
+        depth,
+        allowedTools: record.allowed_tools,
+        maxIterations,
+        queue: [],
+        isProcessingQueue: false,
+        lastAccessedAt: Date.now(),
+      };
+
+      this.activeSessions.set(sessionId, container);
+      this.pruneInactiveSessions();
+      return container;
+    })();
+
+    this.resurrectionPromises.set(sessionId, promise);
+    try {
+      return await promise;
+    } finally {
+      this.resurrectionPromises.delete(sessionId);
     }
-
-    const container: ActiveSessionContainer = {
-      record,
-      runtime,
-      workspacePath: record.workspace_path ?? './',
-      safetyMode: (record.safety_mode as 'autonomous' | 'semi-autonomous' | 'safe') ?? 'semi-autonomous',
-      tier: 'balanced',
-      depth: 1,
-      queue: [],
-      isProcessingQueue: false,
-      lastAccessedAt: Date.now(),
-    };
-
-    this.activeSessions.set(sessionId, container);
-    this.pruneInactiveSessions();
-    return container;
   }
 
-  /**
-   * Create mesh communication & recursive sub-session delegation tools for agents
-   * to use internally during execution.
-   */
-  private createMeshToolsForSession(sessionId: string, currentDepth = 0): SubagentTool[] {
+  private createMeshToolsForSession(
+    sessionId: string,
+    currentDepth = 0,
+    allowRecursiveSpawn = currentDepth < MAX_SESSION_DEPTH,
+  ): SubagentTool[] {
     const tools: SubagentTool[] = [
       {
         name: 'mesh_send_message',
@@ -1160,8 +1418,14 @@ export class SessionManager {
           required: ['target_session_id', 'message'],
         },
         execute: async (args) => {
-          const target = String(args.target_session_id);
-          const content = String(args.message);
+          if (typeof args.target_session_id !== 'string' || !args.target_session_id.trim()) {
+            return { success: false, output: '', error: 'target_session_id must be a non-empty string' };
+          }
+          if (typeof args.message !== 'string' || !args.message.trim()) {
+            return { success: false, output: '', error: 'message must be a non-empty string' };
+          }
+          const target = args.target_session_id.trim();
+          const content = args.message;
           const awaitResponse = Boolean(args.await_response);
           try {
             const res = await this.sendSessionMessage({
@@ -1256,7 +1520,7 @@ export class SessionManager {
           try {
             const peers = await this.listSessions(undefined, 'active');
             const summaries = peers
-              .filter((p) => p.id !== sessionId)
+              .filter((p) => p.id !== sessionId && p.provider !== 'host')
               .map((p) => ({
                 id: p.id,
                 name: p.name,
@@ -1280,8 +1544,7 @@ export class SessionManager {
       },
     ];
 
-    // Allow child sessions to spin up their own sub-sessions if within depth limit
-    if (currentDepth < MAX_SESSION_DEPTH) {
+    if (allowRecursiveSpawn) {
       tools.push({
         name: 'mesh_invoke_session',
         description:
@@ -1313,17 +1576,29 @@ export class SessionManager {
           required: ['initial_message'],
         },
         execute: async (args) => {
+          if (typeof args.initial_message !== 'string' || !args.initial_message.trim()) {
+            return { success: false, output: '', error: 'initial_message must be a non-empty string' };
+          }
           try {
             const res = await this.invokeSession({
-              name: args.name ? String(args.name) : undefined,
-              role: args.role ? String(args.role) : undefined,
-              agent_preset: args.agent_preset ? String(args.agent_preset) : undefined,
-              system_prompt: args.system_prompt ? String(args.system_prompt) : undefined,
+              name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined,
+              role: typeof args.role === 'string' && args.role.trim() ? args.role.trim() : undefined,
+              agent_preset:
+                typeof args.agent_preset === 'string' && args.agent_preset.trim()
+                  ? args.agent_preset.trim()
+                  : undefined,
+              system_prompt:
+                typeof args.system_prompt === 'string' && args.system_prompt.trim()
+                  ? args.system_prompt
+                  : undefined,
               tier: (args.tier as ModelTier | undefined) ?? 'fast',
-              model: args.model ? String(args.model) : undefined,
-              provider: args.provider ? String(args.provider) : undefined,
+              model: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined,
+              provider:
+                typeof args.provider === 'string' && args.provider.trim()
+                  ? args.provider.trim()
+                  : undefined,
               parent_session_id: sessionId,
-              initial_message: String(args.initial_message),
+              initial_message: args.initial_message,
               await_response: args.await_response !== false,
             });
             return {

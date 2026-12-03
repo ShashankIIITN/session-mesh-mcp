@@ -59,6 +59,10 @@ export interface CompletionOptions {
   max_tokens?: number;
   tools?: ToolDefinition[];
   stop?: string[];
+  /** Optional AbortSignal for cancelling in-flight requests / CLI subprocesses. */
+  signal?: AbortSignal;
+  /** Optional request timeout in milliseconds. */
+  timeoutMs?: number;
   /** Optional orchestrator session ID for providers that support persistent conversation contexts (e.g. agy --conversation). */
   sessionId?: string;
   /** Optional workspace path to mount into CLI providers (e.g. agy --add-dir). */
@@ -94,7 +98,7 @@ export interface CompletionResponse {
  */
 export interface LLMProvider {
   readonly name: string;
-  
+
   /**
    * Send a chat completion request.
    */
@@ -102,7 +106,7 @@ export interface LLMProvider {
     messages: ChatMessage[],
     options?: CompletionOptions,
   ): Promise<CompletionResponse>;
-  
+
   /**
    * Check if the provider is properly configured and reachable.
    */

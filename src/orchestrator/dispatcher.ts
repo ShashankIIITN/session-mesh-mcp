@@ -1,6 +1,6 @@
 import { createLogger } from '../utils/logger.js';
-import type { StorageAdapter, JobDefinition } from '../storage/types.js';
-import type { OrchestratorConfig } from '../config/schema.js';
+import type { StorageAdapter } from '../storage/types.js';
+import type { OrchestratorConfig, SafetyMode } from '../config/schema.js';
 import { Supervisor, type SwarmConfig } from './supervisor.js';
 import { PipelineRunner, type PipelineConfig } from './pipeline-runner.js';
 import { PolicyEngine } from './policy-engine.js';
@@ -16,14 +16,16 @@ export class Dispatcher {
   private pipelineRunner = new PipelineRunner();
   private agentPool = new AgentPool();
   private policyEngine: PolicyEngine;
+  private activeJobAborts = new Map<string, AbortController>();
 
   constructor(
     private config: OrchestratorConfig,
     private storage: StorageAdapter,
     private providerRegistry: ProviderRegistry,
     private toolRegistry: BuiltinToolRegistry,
+    policyEngine?: PolicyEngine,
   ) {
-    this.policyEngine = new PolicyEngine(config.server.security);
+    this.policyEngine = policyEngine ?? new PolicyEngine(config.server.security);
   }
 
   /**
@@ -34,14 +36,16 @@ export class Dispatcher {
     goal: string;
     context?: string;
     workspace_path?: string;
-    safety_mode?: 'autonomous' | 'semi-autonomous' | 'safe';
+    safety_mode?: SafetyMode;
   }): Promise<string> {
+    const providerNames = this.providerRegistry.list();
+    if (providerNames.length === 0) {
+      throw new Error('No inference providers configured');
+    }
+
     const safetyMode = this.policyEngine.getEffectiveSafetyMode(params.safety_mode);
     const workspacePath = params.workspace_path ?? './';
-
-    if (params.workspace_path) {
-      this.policyEngine.validateWorkspace(params.workspace_path);
-    }
+    this.policyEngine.validateWorkspace(workspacePath);
 
     const jobId = await this.storage.createJob({
       goal: params.goal,
@@ -50,27 +54,22 @@ export class Dispatcher {
       safety_mode: safetyMode,
     });
 
+    const abortController = new AbortController();
+    this.activeJobAborts.set(jobId, abortController);
+
     const toolContext: ToolContext = {
       workspace_path: workspacePath,
       safety_mode: safetyMode,
       job_id: jobId,
       agent_id: 'supervisor',
+      signal: abortController.signal,
     };
-
-    // Get the first available provider as supervisor
-    const providerNames = this.providerRegistry.list();
-    if (providerNames.length === 0) {
-      await this.storage.updateJobStatus(jobId, 'failed', { output: 'No inference providers configured' });
-      return jobId;
-    }
 
     const supervisorProvider = this.providerRegistry.getOrThrow(providerNames[0]);
     const workerProviders = new Map<string, typeof supervisorProvider>();
     for (const name of providerNames) {
       workerProviders.set(name, this.providerRegistry.getOrThrow(name));
     }
-    // The supervisor asks for workers by role (e.g. "coder"), so also key by agent
-    // definition name, resolving each agent's configured provider.
     for (const [agentName, def] of Object.entries(this.config.agents)) {
       if (!def.provider) continue;
       const provider = this.providerRegistry.get(def.provider);
@@ -83,16 +82,22 @@ export class Dispatcher {
       context: params.context,
       supervisorProvider,
       workerProviders,
+      agentDefs: this.config.agents,
       tools: this.toolRegistry.list(),
       toolContext,
       storage: this.storage,
       maxIterations: 15,
+      signal: abortController.signal,
     };
 
-    // Run in background (don't await)
-    this.supervisor.runSwarm(swarmConfig).catch(err => {
-      logger.error({ error: err, jobId }, 'Background swarm failed');
-    });
+    this.supervisor
+      .runSwarm(swarmConfig)
+      .catch((err) => {
+        logger.error({ error: err, jobId }, 'Background swarm failed');
+      })
+      .finally(() => {
+        this.activeJobAborts.delete(jobId);
+      });
 
     logger.info({ jobId, goal: params.goal }, 'Swarm dispatched');
     return jobId;
@@ -105,7 +110,7 @@ export class Dispatcher {
     pipeline_name: string;
     inputs?: Record<string, string>;
     workspace_path?: string;
-    safety_mode?: 'autonomous' | 'semi-autonomous' | 'safe';
+    safety_mode?: SafetyMode;
   }): Promise<string> {
     const pipeline = this.config.pipelines[params.pipeline_name];
     if (!pipeline) {
@@ -114,10 +119,7 @@ export class Dispatcher {
 
     const safetyMode = this.policyEngine.getEffectiveSafetyMode(params.safety_mode);
     const workspacePath = params.workspace_path ?? './';
-
-    if (params.workspace_path) {
-      this.policyEngine.validateWorkspace(params.workspace_path);
-    }
+    this.policyEngine.validateWorkspace(workspacePath);
 
     const jobId = await this.storage.createJob({
       goal: `Pipeline: ${params.pipeline_name}`,
@@ -127,31 +129,57 @@ export class Dispatcher {
       safety_mode: safetyMode,
     });
 
+    const abortController = new AbortController();
+    this.activeJobAborts.set(jobId, abortController);
+
     const toolContext: ToolContext = {
       workspace_path: workspacePath,
       safety_mode: safetyMode,
       job_id: jobId,
       agent_id: 'pipeline-runner',
+      signal: abortController.signal,
     };
+
+    const providerNames = this.providerRegistry.list();
+    const fallbackProviderName = providerNames[0];
 
     const pipelineConfig: PipelineConfig = {
       jobId,
       pipeline,
       agentDefs: this.config.agents,
-      providerResolver: (name) => this.providerRegistry.getOrThrow(name),
+      providerResolver: (name) => {
+        if (name === 'default' && fallbackProviderName) {
+          return this.providerRegistry.getOrThrow(fallbackProviderName);
+        }
+        return this.providerRegistry.getOrThrow(name);
+      },
+      defaultProviderName: fallbackProviderName,
       tools: this.toolRegistry.list(),
       toolContext,
       storage: this.storage,
       inputs: params.inputs ?? {},
+      signal: abortController.signal,
     };
 
-    // Run in background
-    this.pipelineRunner.run(pipelineConfig).catch(err => {
-      logger.error({ error: err, jobId }, 'Background pipeline failed');
-    });
+    this.pipelineRunner
+      .run(pipelineConfig)
+      .catch((err) => {
+        logger.error({ error: err, jobId }, 'Background pipeline failed');
+      })
+      .finally(() => {
+        this.activeJobAborts.delete(jobId);
+      });
 
     logger.info({ jobId, pipeline: params.pipeline_name }, 'Pipeline dispatched');
     return jobId;
+  }
+
+  async shutdown(): Promise<void> {
+    for (const controller of this.activeJobAborts.values()) {
+      controller.abort();
+    }
+    this.activeJobAborts.clear();
+    this.agentPool.terminateAll();
   }
 
   getAgentPool(): AgentPool {

@@ -7,16 +7,17 @@ export type SafetyMode = z.infer<typeof SafetyModeSchema>;
 // ── Server ─────────────────────────────────────────────────────────
 export const StorageConfigSchema = z.object({
   type: z.enum(['sqlite', 'postgres', 'redis']).default('sqlite'),
-  connection_string: z.string().default('./data/orchestrator.db'),
+  connection_string: z.string().min(1).default('./data/orchestrator.db'),
 });
 
 export const SecurityConfigSchema = z.object({
   default_safety_mode: SafetyModeSchema.default('semi-autonomous'),
-  allowed_workspaces: z.array(z.string()).default(['./']),
+  allowed_workspaces: z.array(z.string().min(1)).default(['./']),
+  allow_safety_escalation: z.boolean().default(false),
 });
 
 export const ServerConfigSchema = z.object({
-  port: z.number().default(4000),
+  port: z.number().int().min(1).max(65535).default(4000),
   storage: StorageConfigSchema.default({}),
   security: SecurityConfigSchema.default({}),
 });
@@ -31,21 +32,27 @@ export const InferenceProviderTypeSchema = z.enum([
 ]);
 export type InferenceProviderType = z.infer<typeof InferenceProviderTypeSchema>;
 
-export const InferenceProviderSchema = z.object({
-  type: InferenceProviderTypeSchema.optional(),
-  model: z.string(),
-  api_key_env: z.string().optional(),
-  base_url: z.string().optional(),
-  binary_path: z.string().optional(),
-  effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
-});
+export const InferenceProviderSchema = z
+  .object({
+    type: InferenceProviderTypeSchema.optional(),
+    model: z.string().min(1),
+    api_key_env: z.string().optional(),
+    base_url: z.string().optional(),
+    binary_path: z.string().optional(),
+    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+    fallback_models: z.array(z.string()).optional(),
+  })
+  .refine(
+    (p) => p.type !== 'openai-compatible' || Boolean(p.base_url && p.base_url.trim()),
+    'openai-compatible provider requires base_url',
+  );
 
 export const ModelTierSchema = z.enum(['fast', 'balanced', 'heavy']);
 export type ModelTier = z.infer<typeof ModelTierSchema>;
 
 export const TierTargetSchema = z.object({
-  provider: z.string(),
-  model: z.string(),
+  provider: z.string().min(1),
+  model: z.string().min(1),
 });
 
 export const InferenceConfigSchema = z.object({
@@ -62,14 +69,14 @@ export const InferenceConfigSchema = z.object({
 
 // ── MCP Gateways ───────────────────────────────────────────────────
 export const McpGatewayConfigSchema = z.object({
-  command: z.string(),
+  command: z.string().min(1),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).default({}),
 });
 
 // ── Agents ─────────────────────────────────────────────────────────
 export const AgentDefinitionSchema = z.object({
-  role: z.string(),
+  role: z.string().min(1),
   provider: z.string().optional(),
   model: z.string().optional(),
   system_prompt: z.string().optional(),
@@ -78,15 +85,21 @@ export const AgentDefinitionSchema = z.object({
 
 // ── Pipelines ──────────────────────────────────────────────────────
 export const PipelineStageSchema = z.object({
-  name: z.string(),
-  agent: z.string(),
+  name: z.string().min(1),
+  agent: z.string().min(1),
   input_artifacts: z.array(z.string()).default([]),
   output_artifact: z.string().optional(),
   checkpoint: z.boolean().default(false),
 });
 
 export const PipelineDefinitionSchema = z.object({
-  stages: z.array(PipelineStageSchema),
+  stages: z
+    .array(PipelineStageSchema)
+    .min(1, 'Pipeline must define at least one stage')
+    .refine(
+      (stages) => new Set(stages.map((s) => s.name)).size === stages.length,
+      'Pipeline stage names must be unique',
+    ),
 });
 
 // ── Root Config ────────────────────────────────────────────────────

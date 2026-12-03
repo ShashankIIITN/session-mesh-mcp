@@ -11,6 +11,7 @@ import type { SubagentTool, ToolContext } from '../builtin-tools/types.js';
 import type { StorageAdapter } from '../storage/types.js';
 
 const logger = createLogger('agent-runtime');
+const MAX_TOOL_RESULT_CHARS = 256 * 1024;
 
 export interface AgentConfig {
   id: string;
@@ -19,7 +20,7 @@ export interface AgentConfig {
   systemPrompt: string;
   provider: LLMProvider;
   tools: SubagentTool[];
-  maxIterations: number; // safety limit on tool-use loops
+  maxIterations: number;
   model?: string;
 }
 
@@ -51,28 +52,39 @@ export class AgentRuntime {
 
   constructor(config: AgentConfig) {
     this.config = config;
-    // Initialize with system prompt
     this.messages.push({ role: 'system', content: config.systemPrompt });
   }
 
   /**
    * Run the agent with a user message and return the final assistant response.
-   * This implements a ReAct loop:
-   * 1. Send messages to LLM
-   * 2. If LLM returns tool_calls, execute them and add results
-   * 3. Repeat until LLM returns a text response (no tool calls) or max iterations hit
    */
   async run(
     userMessage: string,
     context: ToolContext,
     storage?: StorageAdapter,
     jobId?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
+    if (this.status === 'running') {
+      throw new Error(`Agent ${this.config.id} is already running a turn`);
+    }
+    if (this.status === 'terminated') {
+      throw new Error(`Agent ${this.config.id} is terminated`);
+    }
+    if (this.status === 'paused') {
+      throw new Error(`Agent ${this.config.id} is paused`);
+    }
+
     this.status = 'running';
+    this.lastError = undefined;
     this.messages.push({ role: 'user', content: userMessage });
     const streamTargetId = jobId ?? this.config.id;
+    const isSessionJob = Boolean(storage && jobId && jobId === this.config.id);
+    const effectiveContext: ToolContext = {
+      ...context,
+      signal: signal ?? context.signal,
+    };
 
-    // Save user message if storage provided
     if (storage && jobId) {
       await storage.saveAgentMessage(jobId, this.config.id, {
         role: 'user',
@@ -90,20 +102,31 @@ export class AgentRuntime {
       contextTokensUsed: this.contextTokensUsed,
     });
 
+    const isCancelledOrPaused = (): boolean => {
+      const cur = this.getStatus();
+      return cur === 'paused' || cur === 'terminated' || Boolean(effectiveContext.signal?.aborted);
+    };
+
     try {
-      // Build tool definitions for the LLM
-      const toolDefs: ToolDefinition[] = this.config.tools.map(t => ({
+      const toolDefs: ToolDefinition[] = this.config.tools.map((t) => ({
         name: t.name,
         description: t.description,
         parameters: t.parameters,
       }));
 
       for (let i = 0; i < this.config.maxIterations; i++) {
+        const currentStatus = this.getStatus();
+        if (currentStatus === 'paused' || currentStatus === 'terminated') {
+          return `Execution interrupted (${currentStatus})`;
+        }
+        if (effectiveContext.signal?.aborted) {
+          throw new Error('Agent execution aborted');
+        }
+
         this.iterations++;
         logger.debug({ agent: this.config.name, iteration: i + 1 }, 'Agent iteration');
 
         let streamedStepTokens = 0;
-        let streamedNativeTools = 0;
         let streamedNativeTurns = 0;
 
         const summarizeArgs = (args?: Record<string, unknown>): string => {
@@ -127,9 +150,10 @@ export class AgentRuntime {
         const options: CompletionOptions = {
           tools: toolDefs.length > 0 ? toolDefs : undefined,
           model: this.config.model,
+          signal: effectiveContext.signal,
           sessionId: this.config.id,
-          workspacePath: context.workspace_path,
-          safetyMode: context.safety_mode,
+          workspacePath: effectiveContext.workspace_path,
+          safetyMode: effectiveContext.safety_mode,
           allowedToolNames: this.config.tools.map((t) => t.name),
           onProgress: (ev: CompletionProgressEvent) => {
             if (ev.type === 'init') {
@@ -165,7 +189,6 @@ export class AgentRuntime {
             }
 
             if (ev.type === 'tool_done') {
-              streamedNativeTools++;
               this.totalToolCalls++;
               const summary = summarizeArgs(ev.toolArgs);
               const dur = typeof ev.durationSeconds === 'number' ? ` (${ev.durationSeconds.toFixed(2)}s)` : '';
@@ -173,21 +196,28 @@ export class AgentRuntime {
               const toolMsgContent = `[Native Tool: ${ev.toolName}${summary ? ` → ${summary}` : ''}${dur}]\n${outPreview}`;
 
               if (storage && jobId) {
-                void storage.saveAgentMessage(jobId, this.config.id, {
-                  role: 'tool',
-                  content: toolMsgContent,
-                  tool_calls: [
-                    {
-                      id: `native_${Date.now()}_${this.totalToolCalls}`,
-                      name: ev.toolName || 'tool',
-                      arguments: ev.toolArgs || {},
-                    },
-                  ],
-                });
-                void storage.updateSessionStatus(this.config.id, 'running', {
-                  total_tool_calls: this.totalToolCalls,
-                  iterations: this.iterations,
-                });
+                storage
+                  .saveAgentMessage(jobId, this.config.id, {
+                    role: 'tool',
+                    content: toolMsgContent,
+                    tool_calls: [
+                      {
+                        id: `native_${Date.now()}_${this.totalToolCalls}`,
+                        name: ev.toolName || 'tool',
+                        arguments: ev.toolArgs || {},
+                      },
+                    ],
+                  })
+                  .catch((err) => logger.warn({ error: err }, 'Failed to persist streamed tool message'));
+
+                if (isSessionJob) {
+                  storage
+                    .updateSessionStatus(this.config.id, 'running', {
+                      total_tool_calls: this.totalToolCalls,
+                      iterations: this.iterations,
+                    })
+                    .catch((err) => logger.warn({ error: err }, 'Failed to update streamed tool metrics'));
+                }
               }
 
               eventBus.emitJobEvent('session_stream', streamTargetId, {
@@ -216,11 +246,13 @@ export class AgentRuntime {
                 streamedStepTokens += stepTok;
                 this.contextTokensUsed += stepTok;
               }
-              if (storage && jobId) {
-                void storage.updateSessionStatus(this.config.id, 'running', {
-                  total_tool_calls: this.totalToolCalls,
-                  iterations: this.iterations,
-                });
+              if (isSessionJob && storage) {
+                storage
+                  .updateSessionStatus(this.config.id, 'running', {
+                    total_tool_calls: this.totalToolCalls,
+                    iterations: this.iterations,
+                  })
+                  .catch((err) => logger.warn({ error: err }, 'Failed to update streamed thinking metrics'));
               }
               eventBus.emitJobEvent('session_stream', streamTargetId, {
                 sessionId: this.config.id,
@@ -257,6 +289,12 @@ export class AgentRuntime {
 
         const response = await this.config.provider.complete(this.messages, options);
 
+        // If the session was paused or terminated while provider.complete was in flight, do not overwrite status
+        const postCompleteStatus = this.getStatus();
+        if (postCompleteStatus === 'paused' || postCompleteStatus === 'terminated') {
+          return `Execution interrupted (${postCompleteStatus})`;
+        }
+
         // Track token usage across this isolated context window (avoid double-counting streamed tokens)
         if (streamedStepTokens === 0) {
           if (response.usage?.total_tokens) {
@@ -266,16 +304,20 @@ export class AgentRuntime {
             const completionChars = response.content?.length ?? 0;
             this.contextTokensUsed += Math.ceil((promptChars + completionChars) / 4);
           }
+        } else if (response.usage?.total_tokens && response.usage.total_tokens > streamedStepTokens) {
+          this.contextTokensUsed += response.usage.total_tokens - streamedStepTokens;
         }
 
         // If provider returned an error finish_reason, record it as error state
         if (response.finish_reason === 'error') {
-          this.messages.push({ role: 'assistant', content: response.content });
-          this.lastError = response.content;
+          const errorContent = response.content || 'Provider returned an error without details.';
+          this.messages.push({ role: 'assistant', content: errorContent });
+          this.finalOutputTokens += Math.ceil(errorContent.length / 4);
+          this.lastError = errorContent;
           if (storage && jobId) {
             await storage.saveAgentMessage(jobId, this.config.id, {
               role: 'assistant',
-              content: response.content,
+              content: errorContent,
             });
           }
           this.status = 'error';
@@ -283,12 +325,12 @@ export class AgentRuntime {
             sessionId: this.config.id,
             agentName: this.config.name,
             stepType: 'error',
-            statusText: `❌ ${response.content}`,
+            statusText: `❌ ${errorContent}`,
             iterations: this.iterations,
             totalToolCalls: this.totalToolCalls,
             contextTokensUsed: this.contextTokensUsed,
           });
-          return response.content;
+          return errorContent;
         }
 
         // If no tool calls, we have our final answer
@@ -318,15 +360,32 @@ export class AgentRuntime {
         }
 
         // Process built-in / mesh tool calls returned as JSON tool_calls
+        const assistantContent = response.content || `Calling ${response.tool_calls.length} tool(s)...`;
         this.messages.push({
           role: 'assistant',
-          content: response.content || `Calling ${response.tool_calls.length} tool(s)...`,
+          content: assistantContent,
           tool_calls: response.tool_calls,
         });
 
+        if (storage && jobId) {
+          await storage.saveAgentMessage(jobId, this.config.id, {
+            role: 'assistant',
+            content: assistantContent,
+            tool_calls: response.tool_calls,
+          });
+        }
+
         for (const toolCall of response.tool_calls) {
+          if (isCancelledOrPaused()) {
+            const cur = this.getStatus();
+            if (cur === 'paused' || cur === 'terminated') {
+              return `Execution interrupted (${cur})`;
+            }
+            throw new Error('Agent execution aborted');
+          }
+
           this.totalToolCalls++;
-          const tool = this.config.tools.find(t => t.name === toolCall.name);
+          const tool = this.config.tools.find((t) => t.name === toolCall.name);
           const argSummary = summarizeArgs(toolCall.arguments);
 
           eventBus.emitJobEvent('session_stream', streamTargetId, {
@@ -347,7 +406,7 @@ export class AgentRuntime {
             logger.warn({ tool: toolCall.name, agent: this.config.name }, 'Tool not found');
           } else {
             try {
-              const toolResult = await tool.execute(toolCall.arguments, context);
+              const toolResult = await tool.execute(toolCall.arguments, effectiveContext);
               result = toolResult.success
                 ? toolResult.output
                 : `Error: ${toolResult.error ?? toolResult.output}`;
@@ -357,7 +416,12 @@ export class AgentRuntime {
             }
           }
 
-          // Add tool result as a tool message
+          if (result.length > MAX_TOOL_RESULT_CHARS) {
+            result =
+              result.slice(0, MAX_TOOL_RESULT_CHARS) +
+              `\n\n[truncated tool result at ${MAX_TOOL_RESULT_CHARS} chars]`;
+          }
+
           this.messages.push({
             role: 'tool',
             content: result,
@@ -369,6 +433,7 @@ export class AgentRuntime {
               role: 'tool',
               content: result,
               tool_calls: [toolCall],
+              tool_call_id: toolCall.id,
             });
           }
 
@@ -386,15 +451,56 @@ export class AgentRuntime {
         }
       }
 
-      // If we hit max iterations, return last content
-      this.status = 'completed';
-      const lastContent = this.messages.filter(m => m.role === 'assistant').pop()?.content ?? 'Max iterations reached without final response.';
-      return lastContent;
+      const endLoopStatus = this.getStatus();
+      if (endLoopStatus === 'paused' || endLoopStatus === 'terminated') {
+        return `Execution interrupted (${endLoopStatus})`;
+      }
 
+      // Max iterations reached: produce a clean non-placeholder final response
+      const lastNonPlaceholder = [...this.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && !m.tool_calls?.length)?.content;
+      const maxIterMessage =
+        lastNonPlaceholder ??
+        `Max iterations (${this.config.maxIterations}) reached after ${this.totalToolCalls} tool call(s) without a final response.`;
+
+      this.finalOutputTokens += Math.ceil(maxIterMessage.length / 4);
+      if (storage && jobId) {
+        await storage.saveAgentMessage(jobId, this.config.id, {
+          role: 'assistant',
+          content: maxIterMessage,
+        });
+      }
+
+      this.status = 'completed';
+      eventBus.emitJobEvent('session_stream', streamTargetId, {
+        sessionId: this.config.id,
+        agentName: this.config.name,
+        stepType: 'turn_complete',
+        accumulatedText: maxIterMessage,
+        statusText: `✓ Turn reached max iterations (${this.config.maxIterations})`,
+        iterations: this.iterations,
+        totalToolCalls: this.totalToolCalls,
+        contextTokensUsed: this.contextTokensUsed,
+      });
+      return maxIterMessage;
     } catch (error) {
-      this.status = 'error';
-      this.lastError = error instanceof Error ? error.message : String(error);
+      const catchStatus = this.getStatus();
+      if (catchStatus !== 'terminated' && catchStatus !== 'paused') {
+        this.status = 'error';
+      }
+      const errMsg = error instanceof Error ? error.message : String(error);
+      this.lastError = errMsg;
       logger.error({ error, agent: this.config.name }, 'Agent runtime error');
+      eventBus.emitJobEvent('session_stream', streamTargetId, {
+        sessionId: this.config.id,
+        agentName: this.config.name,
+        stepType: 'error',
+        statusText: `❌ ${errMsg}`,
+        iterations: this.iterations,
+        totalToolCalls: this.totalToolCalls,
+        contextTokensUsed: this.contextTokensUsed,
+      });
       throw error;
     }
   }
@@ -414,6 +520,10 @@ export class AgentRuntime {
       contextTokensUsed: this.contextTokensUsed,
       contextFirewallSavedTokens: saved,
     };
+  }
+
+  getProvider(): LLMProvider {
+    return this.config.provider;
   }
 
   setStatus(status: AgentState['status']): void {
@@ -438,8 +548,27 @@ export class AgentRuntime {
   loadMessages(history: ChatMessage[]): void {
     this.messages = [
       { role: 'system', content: this.config.systemPrompt },
-      ...history.filter(m => m.role !== 'system'),
+      ...history.filter((m) => m.role !== 'system'),
     ];
+  }
+
+  /**
+   * Seed token counters from persisted storage upon session resurrection.
+   */
+  restoreMetrics(metrics: {
+    iterations?: number;
+    totalToolCalls?: number;
+    contextTokensUsed?: number;
+    contextFirewallSavedTokens?: number;
+  }): void {
+    if (typeof metrics.iterations === 'number') this.iterations = metrics.iterations;
+    if (typeof metrics.totalToolCalls === 'number') this.totalToolCalls = metrics.totalToolCalls;
+    if (typeof metrics.contextTokensUsed === 'number') {
+      this.contextTokensUsed = metrics.contextTokensUsed;
+      if (typeof metrics.contextFirewallSavedTokens === 'number') {
+        this.finalOutputTokens = Math.max(0, metrics.contextTokensUsed - metrics.contextFirewallSavedTokens);
+      }
+    }
   }
 
   reset(): void {

@@ -1236,7 +1236,7 @@ export function renderDashboardHtml(): string {
           <select id="spawnTier" class="form-select">
             <option value="fast">⚡ Fast (gemini-3.8-flash-low — Low Cost)</option>
             <option value="balanced" selected>⚖️ Balanced (gemini-3.8-flash-high)</option>
-            <option value="heavy">🧠 Heavy (claude-sonnet-4-6 / Frontier)</option>
+            <option value="heavy">🧠 Heavy (Claude Sonnet 5.5 / Opus 5.5)</option>
           </select>
         </div>
         <div class="form-field full">
@@ -1297,16 +1297,49 @@ export function renderDashboardHtml(): string {
       }
     });
 
-    // Optional token auth support (/?token=SECRET)
-    const DASHBOARD_TOKEN = new URLSearchParams(window.location.search).get('token');
+    // Optional token auth support (/?token=SECRET) — capture and strip from URL bar immediately
+    const urlParams = new URLSearchParams(window.location.search);
+    const DASHBOARD_TOKEN = urlParams.get('token');
     if (DASHBOARD_TOKEN) {
-      const nativeFetch = window.fetch.bind(window);
-      window.fetch = (input, init = {}) => {
-        const headers = new Headers(init.headers || {});
-        headers.set('x-dashboard-token', DASHBOARD_TOKEN);
-        return nativeFetch(input, { ...init, headers });
-      };
+      urlParams.delete('token');
+      const cleanedQuery = urlParams.toString();
+      const cleanedUrl = window.location.pathname + (cleanedQuery ? '?' + cleanedQuery : '') + window.location.hash;
+      try {
+        window.history.replaceState(null, '', cleanedUrl);
+      } catch {}
     }
+
+    function showAuthOrErrorBanner(msg) {
+      let banner = document.getElementById('dashErrorBanner');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'dashErrorBanner';
+        banner.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:9999;background:rgba(127,29,29,0.95);color:#fecaca;border:1px solid #f87171;padding:10px 14px;border-radius:8px;font-size:0.8rem;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,0.45);';
+        document.body.appendChild(banner);
+      }
+      banner.textContent = msg;
+      banner.style.display = 'block';
+    }
+
+    function clearErrorBanner() {
+      const banner = document.getElementById('dashErrorBanner');
+      if (banner) banner.style.display = 'none';
+    }
+
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (input, init = {}) => {
+      const headers = new Headers(init.headers || {});
+      if (DASHBOARD_TOKEN) {
+        headers.set('x-dashboard-token', DASHBOARD_TOKEN);
+      }
+      const res = await nativeFetch(input, { ...init, headers });
+      if (res.status === 401) {
+        showAuthOrErrorBanner('Unauthorized (401): Missing or invalid DASHBOARD_TOKEN. Open dashboard with ?token=YOUR_TOKEN.');
+      } else if (res.ok) {
+        clearErrorBanner();
+      }
+      return res;
+    };
 
     // ── State ────────────────────────────────────────────────────────
     let activeTab = 'sessions';
@@ -1314,6 +1347,9 @@ export function renderDashboardHtml(): string {
     let meshStats = null;
     let selectedSessionId = null;
     let sessionFilter = 'all';
+    let sessionDetailSeq = 0;
+    let jobDetailSeq = 0;
+    let sseConnected = false;
 
     // Real-time SSE activity logs and live streaming text per session
     const sessionLiveLogs = {};
@@ -1374,17 +1410,24 @@ export function renderDashboardHtml(): string {
       // 2. Escape remaining raw HTML characters
       text = escapeHtml(text);
 
-      // 3. Markdown links: [label](url) — supports file:/// workspace references and http(s):// links
+      // 3. Extract markdown links into placeholders BEFORE emphasis parsing so URLs with __ or ** aren't corrupted
+      const linkSpans = [];
       text = text.replace(/\\[([^\\]]+)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)/g, (_, label, rawHref) => {
         const href = rawHref.replace(/&amp;/g, '&');
+        const idx = linkSpans.length;
         if (/^https?:\\/\\//i.test(href)) {
-          return \`<a href="\${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">\${label}</a>\`;
+          linkSpans.push(\`<a href="\${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">\${label}</a>\`);
+        } else if (/^file:\\/\\/\\//i.test(href)) {
+          const rawPath = href.replace(/^file:\\/\\/\\//i, '');
+          let decodedTitle = rawPath;
+          try {
+            decodedTitle = decodeURIComponent(rawPath);
+          } catch {}
+          linkSpans.push(\`<span class="md-file-ref" title="\${escapeHtml(decodedTitle)}">📄 \${label}</span>\`);
+        } else {
+          linkSpans.push(\`<code>\${label}</code>\`);
         }
-        if (/^file:\\/\\/\\//i.test(href)) {
-          const decodedTitle = decodeURIComponent(href.replace(/^file:\\/\\/\\//i, ''));
-          return \`<span class="md-file-ref" title="\${escapeHtml(decodedTitle)}">📄 \${label}</span>\`;
-        }
-        return \`<code>\${label}</code>\`;
+        return \`\\x00LINK\${idx}\\x00\`;
       });
 
       // 4. Bold + Italic, Bold, Italic, Strikethrough
@@ -1395,12 +1438,15 @@ export function renderDashboardHtml(): string {
         .replace(/(^|[\\s(])\\*([^*\\n]+)\\*(?=[\\s).,!?:;]|$)/g, '$1<em>$2</em>')
         .replace(/~~([^~\\n]+)~~/g, '<del>$1</del>');
 
-      // 5. Restore inline code spans
+      // 5. Restore link and inline code placeholders
+      text = text.replace(/\\x00LINK(\\d+)\\x00/g, (_, idx) => linkSpans[Number(idx)] || '');
       text = text.replace(/\\x00CODE(\\d+)\\x00/g, (_, idx) => codeSpans[Number(idx)] || '');
       return text;
     }
 
-    function renderMarkdownToHtml(rawText) {
+    const MAX_BLOCKQUOTE_DEPTH = 10;
+
+    function renderMarkdownToHtml(rawText, depth = 0) {
       if (!rawText) return '';
       const normalized = String(rawText).replace(/\\r\\n/g, '\\n');
 
@@ -1455,13 +1501,13 @@ export function renderDashboardHtml(): string {
         }
 
         // Blockquote (> ...)
-        if (/^\\s*>\\s?/.test(line)) {
+        if (depth < MAX_BLOCKQUOTE_DEPTH && /^\\s*>\\s?/.test(line)) {
           const quoteLines = [];
           while (i < lines.length && /^\\s*>\\s?/.test(lines[i])) {
             quoteLines.push(lines[i].replace(/^\\s*>\\s?/, ''));
             i++;
           }
-          out.push(\`<blockquote>\${renderMarkdownToHtml(quoteLines.join('\\n'))}</blockquote>\`);
+          out.push(\`<blockquote>\${renderMarkdownToHtml(quoteLines.join('\\n'), depth + 1)}</blockquote>\`);
           continue;
         }
 
@@ -1565,16 +1611,45 @@ export function renderDashboardHtml(): string {
       return out.join('\\n');
     }
 
+    function setSafeHtml(el, html) {
+      if (!el) return;
+      if ('setHTML' in Element.prototype) {
+        el.setHTML(html, { sanitizer: MD_SANITIZER_CONFIG });
+      } else {
+        // Strip any unexpected elements/event handlers if Sanitizer API is unavailable
+        const tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        const allowedTags = new Set(MD_SANITIZER_CONFIG.elements.map((t) => t.toUpperCase()));
+        const allowedAttrs = new Set(MD_SANITIZER_CONFIG.attributes);
+        const walk = (node) => {
+          for (const child of Array.from(node.childNodes)) {
+            if (child.nodeType === 1) {
+              const tag = child.tagName.toUpperCase();
+              if (!allowedTags.has(tag)) {
+                child.remove();
+                continue;
+              }
+              for (const attr of Array.from(child.attributes)) {
+                if (!allowedAttrs.has(attr.name)) {
+                  child.removeAttribute(attr.name);
+                } else if (attr.name === 'href' && !/^https?:\\/\\//i.test(attr.value)) {
+                  child.removeAttribute('href');
+                }
+              }
+              walk(child);
+            }
+          }
+        };
+        walk(tpl.content);
+        el.replaceChildren(tpl.content);
+      }
+    }
+
     function setMarkdownContent(el, rawText) {
       if (!el) return;
       const text = String(rawText === null || rawText === undefined ? '' : rawText);
       el.dataset.rawMarkdown = text;
-      const html = renderMarkdownToHtml(text);
-      if ('setHTML' in Element.prototype) {
-        el.setHTML(html, { sanitizer: MD_SANITIZER_CONFIG });
-      } else {
-        el.innerHTML = html;
-      }
+      setSafeHtml(el, renderMarkdownToHtml(text));
     }
 
     function renderMessageBodyHtml(role, content) {
@@ -1654,8 +1729,20 @@ export function renderDashboardHtml(): string {
     async function fetchSessions() {
       try {
         const res = await fetch('/api/sessions');
+        if (!res.ok) return;
         const data = await res.json();
         sessions = data.sessions || [];
+        // Prune live stream maps for sessions no longer present
+        const activeIds = new Set(sessions.map((s) => s.id));
+        for (const key of Object.keys(sessionLiveLogs)) {
+          if (!activeIds.has(key)) delete sessionLiveLogs[key];
+        }
+        for (const key of Object.keys(sessionLiveStreams)) {
+          if (!activeIds.has(key)) delete sessionLiveStreams[key];
+        }
+        for (const key of Object.keys(sessionLiveStatus)) {
+          if (!activeIds.has(key)) delete sessionLiveStatus[key];
+        }
         const specialistCount = sessions.filter((s) => s.provider !== 'host').length;
         document.getElementById('tabCount-sessions').innerText = specialistCount;
         renderSessionList();
@@ -1709,7 +1796,7 @@ export function renderDashboardHtml(): string {
         const badgeCls = formatSessionBadgeClass(s.status, s.iterations);
         const badgeLabel = formatSessionStatusLabel(s.status, s.iterations);
         return \`
-          <div class="item-card depth-\${depth} \${s.id === selectedSessionId ? 'active' : ''}" onclick="selectSession('\${escapeHtml(s.id)}')">
+          <div class="item-card depth-\${depth} \${s.id === selectedSessionId ? 'active' : ''}" data-session-id="\${escapeHtml(s.id)}">
             <div class="item-top">
               <div class="item-title">
                 \${depth > 0 ? '<span style="color: var(--primary);">↳</span>' : ''}
@@ -1804,9 +1891,12 @@ export function renderDashboardHtml(): string {
     }
 
     async function fetchSessionDetail(id) {
+      const reqSeq = ++sessionDetailSeq;
       try {
         const res = await fetch(\`/api/sessions/\${encodeURIComponent(id)}\`);
+        if (!res.ok) return;
         const data = await res.json();
+        if (reqSeq !== sessionDetailSeq || selectedSessionId !== id) return;
         const sess = data.session;
         if (!sess) return;
 
@@ -1848,18 +1938,37 @@ export function renderDashboardHtml(): string {
         document.getElementById('sessMetricIterations').innerText = formatNumber(sess.iterations || 0);
         document.getElementById('sessMetricTools').innerText = formatNumber(sess.total_tool_calls || 0);
 
-        // Action buttons
+        // Action buttons (use data-* attributes + delegated listener instead of inline onclick)
         const actionsEl = document.getElementById('sessActionButtons');
+        actionsEl.replaceChildren();
         if (sess.status === 'terminated') {
-          actionsEl.innerHTML = '<span class="badge badge-terminated">Terminated</span>';
+          const span = document.createElement('span');
+          span.className = 'badge badge-terminated';
+          span.textContent = 'Terminated';
+          actionsEl.appendChild(span);
         } else {
-          actionsEl.innerHTML = \`
-            \${sess.status === 'paused'
-              ? \`<button class="btn btn-primary" onclick="sessionAction('\${escapeHtml(sess.id)}', 'resume')">▶ Resume</button>\`
-              : \`<button class="btn btn-warning" onclick="sessionAction('\${escapeHtml(sess.id)}', 'pause')">⏸ Pause</button>\`
-            }
-            <button class="btn btn-danger" onclick="sessionAction('\${escapeHtml(sess.id)}', 'terminate')">✕ Terminate</button>
-          \`;
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          if (sess.status === 'paused') {
+            toggleBtn.className = 'btn btn-primary';
+            toggleBtn.textContent = '▶ Resume';
+            toggleBtn.dataset.action = 'resume';
+          } else {
+            toggleBtn.className = 'btn btn-warning';
+            toggleBtn.textContent = '⏸ Pause';
+            toggleBtn.dataset.action = 'pause';
+          }
+          toggleBtn.dataset.sessionId = sess.id;
+
+          const termBtn = document.createElement('button');
+          termBtn.type = 'button';
+          termBtn.className = 'btn btn-danger';
+          termBtn.textContent = '✕ Terminate';
+          termBtn.dataset.action = 'terminate';
+          termBtn.dataset.sessionId = sess.id;
+
+          actionsEl.appendChild(toggleBtn);
+          actionsEl.appendChild(termBtn);
         }
 
         const messages = data.messages || [];
@@ -1877,6 +1986,15 @@ export function renderDashboardHtml(): string {
         const outQuickStartEl = document.getElementById('sessOutputQuickStart');
         const outActionsEl = document.getElementById('sessOutputActions');
 
+        const makeCopyBtn = (label) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn btn-outline';
+          b.textContent = label;
+          b.addEventListener('click', () => copyTextById('sessOutputContent'));
+          return b;
+        };
+
         if (sess.status === 'running') {
           outQuickStartEl.style.display = 'none';
           outBadgeEl.className = 'badge badge-running';
@@ -1887,7 +2005,7 @@ export function renderDashboardHtml(): string {
             liveStreamText ||
               (latestAssistant ? latestAssistant.content : '⏳ Specialist is inspecting workspace files and running tools in its isolated context window. Output will stream here live...')
           );
-          outActionsEl.innerHTML = \`<button type="button" class="btn btn-outline" onclick="copyTextById('sessOutputContent')">📋 Copy Markdown</button>\`;
+          outActionsEl.replaceChildren(makeCopyBtn('📋 Copy Markdown'));
         } else if (latestAssistant) {
           outQuickStartEl.style.display = 'none';
           const isErrOutput =
@@ -1899,16 +2017,18 @@ export function renderDashboardHtml(): string {
             outBadgeEl.innerText = '❌ Execution Error';
             outContentEl.style.borderColor = 'rgba(248, 113, 113, 0.5)';
             setMarkdownContent(outContentEl, latestAssistant.content);
-            outActionsEl.innerHTML = \`
-              <button type="button" class="btn btn-primary" onclick="triggerQuickPrompt(\${JSON.stringify(firstUserPrompt).replace(/"/g, '&quot;')})">↻ Retry Original Task</button>
-              <button type="button" class="btn btn-outline" onclick="copyTextById('sessOutputContent')">📋 Copy</button>
-            \`;
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'btn btn-primary';
+            retryBtn.textContent = '↻ Retry Original Task';
+            retryBtn.addEventListener('click', () => triggerQuickPrompt(firstUserPrompt));
+            outActionsEl.replaceChildren(retryBtn, makeCopyBtn('📋 Copy'));
           } else {
             outBadgeEl.className = 'badge badge-completed';
             outBadgeEl.innerText = '✓ Completed Deliverable';
             outContentEl.style.borderColor = 'rgba(52, 211, 153, 0.4)';
             setMarkdownContent(outContentEl, latestAssistant.content);
-            outActionsEl.innerHTML = \`<button type="button" class="btn btn-outline" onclick="copyTextById('sessOutputContent')">📋 Copy Markdown</button>\`;
+            outActionsEl.replaceChildren(makeCopyBtn('📋 Copy Markdown'));
           }
         } else {
           outQuickStartEl.style.display = 'block';
@@ -1916,7 +2036,7 @@ export function renderDashboardHtml(): string {
           outBadgeEl.innerText = '○ Awaiting First Task';
           outContentEl.style.borderColor = 'var(--border-light)';
           setMarkdownContent(outContentEl, 'No deliverable yet — click one of the quick-start tasks above or type an instruction below.');
-          outActionsEl.innerHTML = '';
+          outActionsEl.replaceChildren();
         }
 
         // Transcript
@@ -1925,15 +2045,32 @@ export function renderDashboardHtml(): string {
         if (messages.length === 0) {
           feed.innerHTML = '<div style="padding: 1rem; color: var(--text-muted); font-size: 0.82rem;">No conversation turns recorded yet. Send a prompt below to start a turn in this isolated context window.</div>';
         } else {
-          feed.innerHTML = messages.map((m) => \`
-            <div class="msg-bubble \${escapeHtml(m.role)}">
-              <div class="msg-meta">
-                <strong>\${escapeHtml(m.role === 'tool' ? '🔧 TOOL EXECUTION' : m.role.toUpperCase())}</strong>
-                <span>\${formatRelativeTime(m.timestamp)}</span>
-              </div>
-              <div class="msg-body \${m.role === 'tool' ? '' : 'markdown-body'}">\${renderMessageBodyHtml(m.role, m.content)}</div>
-            </div>
-          \`).join('');
+          const frag = document.createDocumentFragment();
+          for (const m of messages) {
+            const bubble = document.createElement('div');
+            bubble.className = 'msg-bubble ' + String(m.role || '');
+            const meta = document.createElement('div');
+            meta.className = 'msg-meta';
+            const strong = document.createElement('strong');
+            strong.textContent = m.role === 'tool' ? '🔧 TOOL EXECUTION' : String(m.role || '').toUpperCase();
+            const ts = document.createElement('span');
+            ts.textContent = formatRelativeTime(m.timestamp);
+            meta.appendChild(strong);
+            meta.appendChild(ts);
+
+            const body = document.createElement('div');
+            if (m.role === 'tool') {
+              body.className = 'msg-body';
+              body.textContent = m.content || '';
+            } else {
+              body.className = 'msg-body markdown-body';
+              setMarkdownContent(body, m.content || '');
+            }
+            bubble.appendChild(meta);
+            bubble.appendChild(body);
+            frag.appendChild(bubble);
+          }
+          feed.replaceChildren(frag);
         }
 
         // Inbox table
@@ -1943,15 +2080,41 @@ export function renderDashboardHtml(): string {
         if (inbox.length === 0) {
           tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">No inbox messages yet.</td></tr>';
         } else {
-          tbody.innerHTML = inbox.map((msg) => \`
-            <tr>
-              <th>\${formatRelativeTime(msg.created_at)}</th>
-              <td style="font-family: var(--font-mono); font-size: 0.75rem;">\${escapeHtml(msg.sender_session_id)} → \${escapeHtml(msg.recipient_session_id)}</td>
-              <td><span class="badge badge-queued">\${escapeHtml(msg.message_type)}</span></td>
-              <td><span class="badge \${msg.read ? 'badge-completed' : 'badge-running'}">\${msg.read ? 'Read' : 'Unread'}</span></td>
-              <td class="markdown-body" style="max-width: 520px;">\${renderMarkdownToHtml(msg.content)}</td>
-            </tr>
-          \`).join('');
+          const frag = document.createDocumentFragment();
+          for (const msg of inbox) {
+            const tr = document.createElement('tr');
+            const th = document.createElement('th');
+            th.textContent = formatRelativeTime(msg.created_at);
+
+            const tdRoute = document.createElement('td');
+            tdRoute.style.cssText = 'font-family: var(--font-mono); font-size: 0.75rem;';
+            tdRoute.textContent = \`\${msg.sender_session_id} → \${msg.recipient_session_id}\`;
+
+            const tdType = document.createElement('td');
+            const typeBadge = document.createElement('span');
+            typeBadge.className = 'badge badge-queued';
+            typeBadge.textContent = msg.message_type;
+            tdType.appendChild(typeBadge);
+
+            const tdRead = document.createElement('td');
+            const readBadge = document.createElement('span');
+            readBadge.className = \`badge \${msg.read ? 'badge-completed' : 'badge-running'}\`;
+            readBadge.textContent = msg.read ? 'Read' : 'Unread';
+            tdRead.appendChild(readBadge);
+
+            const tdBody = document.createElement('td');
+            tdBody.className = 'markdown-body';
+            tdBody.style.maxWidth = '520px';
+            setMarkdownContent(tdBody, msg.content || '');
+
+            tr.appendChild(th);
+            tr.appendChild(tdRoute);
+            tr.appendChild(tdType);
+            tr.appendChild(tdRead);
+            tr.appendChild(tdBody);
+            frag.appendChild(tr);
+          }
+          tbody.replaceChildren(frag);
         }
       } catch (err) {
         console.error('Session detail fetch failed:', err);
@@ -1972,7 +2135,12 @@ export function renderDashboardHtml(): string {
     }
 
     async function killAllSessions() {
-      await fetch('/api/sessions/kill-all', { method: 'POST' });
+      if (!window.confirm('Terminate all active sessions in the mesh?')) return;
+      await fetch('/api/sessions/kill-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
       await refreshAll();
     }
 
@@ -2115,7 +2283,7 @@ export function renderDashboardHtml(): string {
       }
 
       container.innerHTML = filtered.map((j) => \`
-        <div class="item-card \${j.id === selectedJobId ? 'active' : ''}" onclick="selectJob('\${escapeHtml(j.id)}')">
+        <div class="item-card \${j.id === selectedJobId ? 'active' : ''}" data-job-id="\${escapeHtml(j.id)}">
           <div class="item-top">
             <span class="badge tier-\${j.mode === 'swarm' ? 'heavy' : j.mode === 'pipeline' ? 'balanced' : 'fast'}">\${escapeHtml(j.mode)}</span>
             <span class="badge badge-\${escapeHtml(j.status)}">\${escapeHtml(j.status)}</span>
@@ -2138,6 +2306,7 @@ export function renderDashboardHtml(): string {
     }
 
     async function fetchJobDetail(id) {
+      const reqSeq = ++jobDetailSeq;
       try {
         const [jobRes, msgsRes, artsRes, cpsRes] = await Promise.all([
           fetch(\`/api/jobs/\${encodeURIComponent(id)}\`),
@@ -2145,9 +2314,9 @@ export function renderDashboardHtml(): string {
           fetch(\`/api/jobs/\${encodeURIComponent(id)}/artifacts\`),
           fetch(\`/api/jobs/\${encodeURIComponent(id)}/checkpoints\`),
         ]);
-
+        if (!jobRes.ok) return;
         const { job } = await jobRes.json();
-        if (!job) return;
+        if (!job || reqSeq !== jobDetailSeq || selectedJobId !== id) return;
 
         document.getElementById('jobHeaderGoal').innerText = job.goal;
         document.getElementById('jobHeaderSub').innerText = \`Job ID: \${job.id} • Workspace: \${job.workspace_path || './'}\`;
@@ -2174,28 +2343,37 @@ export function renderDashboardHtml(): string {
           outCard.style.display = 'none';
         }
 
-        // Checkpoints
+        // Checkpoints (preserve #cpFeedbackInput while user types)
         const cpsData = await cpsRes.json();
         const pending = (cpsData.checkpoints || []).filter((c) => c.status === 'pending');
         const cpBanner = document.getElementById('jobCheckpointBanner');
         if (pending.length > 0) {
           const cp = pending[0];
+          const existingCpId = cpBanner.dataset.checkpointId;
+          const prevInput = document.getElementById('cpFeedbackInput');
+          const savedFeedback = existingCpId === cp.id && prevInput ? prevInput.value : '';
           cpBanner.style.display = 'block';
-          cpBanner.innerHTML = \`
-            <div class="card" style="border-color: var(--warning); background: var(--warning-soft);">
-              <div class="card-header">
-                <strong style="color: var(--warning);">⚠️ Human Checkpoint Approval Required: \${escapeHtml(cp.stage_name)}</strong>
-                <span class="badge badge-waiting_approval">Pending</span>
+          if (existingCpId !== cp.id) {
+            cpBanner.dataset.checkpointId = cp.id;
+            cpBanner.innerHTML = \`
+              <div class="card" style="border-color: var(--warning); background: var(--warning-soft);">
+                <div class="card-header">
+                  <strong style="color: var(--warning);">⚠️ Human Checkpoint Approval Required: \${escapeHtml(cp.stage_name)}</strong>
+                  <span class="badge badge-waiting_approval">Pending</span>
+                </div>
+                <p style="font-size: 0.85rem; margin-bottom: 0.85rem;">\${escapeHtml(cp.action_description)}</p>
+                <div style="display: flex; gap: 0.5rem;">
+                  <input type="text" id="cpFeedbackInput" class="search-input" placeholder="Optional reviewer feedback..." />
+                  <button type="button" class="btn btn-primary" data-cp-id="\${escapeHtml(cp.id)}" data-decision="approve">✓ Approve</button>
+                  <button type="button" class="btn btn-danger" data-cp-id="\${escapeHtml(cp.id)}" data-decision="reject">✕ Reject</button>
+                </div>
               </div>
-              <p style="font-size: 0.85rem; margin-bottom: 0.85rem;">\${escapeHtml(cp.action_description)}</p>
-              <div style="display: flex; gap: 0.5rem;">
-                <input type="text" id="cpFeedbackInput" class="search-input" placeholder="Optional reviewer feedback..." />
-                <button class="btn btn-primary" onclick="resolveCheckpoint('\${escapeHtml(cp.id)}', 'approve')">✓ Approve</button>
-                <button class="btn btn-danger" onclick="resolveCheckpoint('\${escapeHtml(cp.id)}', 'reject')">✕ Reject</button>
-              </div>
-            </div>
-          \`;
+            \`;
+          } else if (prevInput) {
+            prevInput.value = savedFeedback;
+          }
         } else {
+          delete cpBanner.dataset.checkpointId;
           cpBanner.style.display = 'none';
         }
 
@@ -2206,7 +2384,7 @@ export function renderDashboardHtml(): string {
         if (arts.length > 0) {
           artsCard.style.display = 'block';
           document.getElementById('jobArtifactsGrid').innerHTML = arts.map((a) => \`
-            <div class="item-card" data-name="\${escapeHtml(a.name)}" onclick="openArtifactModal('\${escapeHtml(id)}', this.dataset.name)">
+            <div class="item-card" data-job-id="\${escapeHtml(id)}" data-name="\${escapeHtml(a.name)}">
               <div style="font-weight: 600; font-size: 0.85rem;">📄 \${escapeHtml(a.name)}</div>
               <div style="font-size: 0.72rem; color: var(--text-muted); margin-top: 0.25rem;">\${formatRelativeTime(a.created_at)}</div>
             </div>
@@ -2222,15 +2400,32 @@ export function renderDashboardHtml(): string {
         if (msgs.length === 0) {
           feed.innerHTML = '<div style="padding: 1rem; color: var(--text-muted); font-size: 0.82rem;">No transcript messages recorded for this job.</div>';
         } else {
-          feed.innerHTML = msgs.map((m) => \`
-            <div class="msg-bubble \${escapeHtml(m.role)}">
-              <div class="msg-meta">
-                <strong>\${escapeHtml(m.role.toUpperCase())}</strong>
-                <span>\${formatRelativeTime(m.timestamp)}</span>
-              </div>
-              <div class="msg-body \${m.role === 'tool' ? '' : 'markdown-body'}">\${renderMessageBodyHtml(m.role, m.content)}</div>
-            </div>
-          \`).join('');
+          const frag = document.createDocumentFragment();
+          for (const m of msgs) {
+            const bubble = document.createElement('div');
+            bubble.className = 'msg-bubble ' + String(m.role || '');
+            const meta = document.createElement('div');
+            meta.className = 'msg-meta';
+            const strong = document.createElement('strong');
+            strong.textContent = String(m.role || '').toUpperCase();
+            const ts = document.createElement('span');
+            ts.textContent = formatRelativeTime(m.timestamp);
+            meta.appendChild(strong);
+            meta.appendChild(ts);
+
+            const body = document.createElement('div');
+            if (m.role === 'tool') {
+              body.className = 'msg-body';
+              body.textContent = m.content || '';
+            } else {
+              body.className = 'msg-body markdown-body';
+              setMarkdownContent(body, m.content || '');
+            }
+            bubble.appendChild(meta);
+            bubble.appendChild(body);
+            frag.appendChild(bubble);
+          }
+          feed.replaceChildren(frag);
         }
       } catch (err) {
         console.error('Job detail fetch failed:', err);
@@ -2275,7 +2470,7 @@ export function renderDashboardHtml(): string {
         const tiers = appConfig.inference?.tiers || {
           fast: { provider: 'agy', model: 'gemini-3.8-flash-low' },
           balanced: { provider: 'agy', model: 'gemini-3.8-flash-high' },
-          heavy: { provider: 'agy_claude', model: 'claude-sonnet-4-6' },
+          heavy: { provider: 'agy_claude', model: 'claude-sonnet-5-5-high' },
         };
         document.getElementById('configTiersGrid').innerHTML = Object.entries(tiers).map(([tierName, cfg]) => \`
           <div class="metric-box">
@@ -2301,7 +2496,7 @@ export function renderDashboardHtml(): string {
               \${escapeHtml((a.tools || []).join(', ') || 'all workspace tools')}
             </td>
             <td>
-              <button class="btn btn-outline" style="padding: 3px 8px; font-size: 0.72rem;" onclick="openSpawnDialog('\${escapeHtml(id)}')">⚡ Spawn</button>
+              <button type="button" class="btn btn-outline" style="padding: 3px 8px; font-size: 0.72rem;" data-spawn-preset="\${escapeHtml(id)}">⚡ Spawn</button>
             </td>
           </tr>
         \`).join('');
@@ -2327,17 +2522,45 @@ export function renderDashboardHtml(): string {
       navigator.clipboard?.writeText(text);
     }
 
+    // ── Delegated Event Listeners (XSS-safe, no inline ID interpolation) ──
+    document.getElementById('sessionListContainer')?.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-session-id]');
+      if (card?.dataset.sessionId) selectSession(card.dataset.sessionId);
+    });
+    document.getElementById('sessActionButtons')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action][data-session-id]');
+      if (btn) sessionAction(btn.dataset.sessionId, btn.dataset.action);
+    });
+    document.getElementById('jobListContainer')?.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-job-id]');
+      if (card?.dataset.jobId) selectJob(card.dataset.jobId);
+    });
+    document.getElementById('jobCheckpointBanner')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-cp-id][data-decision]');
+      if (btn) resolveCheckpoint(btn.dataset.cpId, btn.dataset.decision);
+    });
+    document.getElementById('jobArtifactsGrid')?.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-job-id][data-name]');
+      if (card) openArtifactModal(card.dataset.jobId, card.dataset.name);
+    });
+    document.getElementById('configAgentsTableBody')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-spawn-preset]');
+      if (btn) openSpawnDialog(btn.dataset.spawnPreset);
+    });
+
     // ── Real-Time SSE Connection ─────────────────────────────────────
     const sseBadge = document.getElementById('sseStatusBadge');
     const sseUrl = '/api/events' + (DASHBOARD_TOKEN ? '?token=' + encodeURIComponent(DASHBOARD_TOKEN) : '');
     const sse = new EventSource(sseUrl);
 
     sse.onopen = () => {
+      sseConnected = true;
       sseBadge.className = 'badge badge-idle';
       sseBadge.innerText = '● Live SSE';
     };
 
     sse.onerror = () => {
+      sseConnected = false;
       sseBadge.className = 'badge badge-warning';
       sseBadge.innerText = '○ Reconnecting...';
     };
@@ -2349,6 +2572,35 @@ export function renderDashboardHtml(): string {
         sseRefreshTimer = null;
         await refreshAll();
       }, delayMs);
+    }
+
+    let pendingStreamRaf = null;
+    let pendingSidebarRender = false;
+    let pendingMarkdownSid = null;
+
+    function scheduleStreamDomFlush(sid, updateSidebar, updateMarkdown) {
+      if (updateSidebar) pendingSidebarRender = true;
+      if (updateMarkdown) pendingMarkdownSid = sid;
+      if (pendingStreamRaf) return;
+      const runFlush = () => {
+        pendingStreamRaf = null;
+        if (pendingSidebarRender) {
+          pendingSidebarRender = false;
+          renderSessionList();
+        }
+        if (pendingMarkdownSid && pendingMarkdownSid === selectedSessionId) {
+          const text = sessionLiveStreams[pendingMarkdownSid];
+          if (typeof text === 'string' && text.length > 0) {
+            setMarkdownContent(document.getElementById('sessOutputContent'), text);
+          }
+        }
+        pendingMarkdownSid = null;
+      };
+      if (typeof window.requestAnimationFrame === 'function') {
+        pendingStreamRaf = window.requestAnimationFrame(runFlush);
+      } else {
+        pendingStreamRaf = setTimeout(runFlush, 60);
+      }
     }
 
     sse.onmessage = (e) => {
@@ -2365,7 +2617,6 @@ export function renderDashboardHtml(): string {
           sessionLiveStatus[sid] = statusText;
 
           if (!sessionLiveLogs[sid]) sessionLiveLogs[sid] = [];
-          // Avoid spamming duplicate consecutive text_delta log lines; log start of streaming or non-delta steps
           if (ev.data?.stepType !== 'text_delta') {
             sessionLiveLogs[sid].push(\`[\${timeStr}] \${statusText}\`);
             if (sessionLiveLogs[sid].length > 80) sessionLiveLogs[sid].shift();
@@ -2375,8 +2626,8 @@ export function renderDashboardHtml(): string {
             sessionLiveStreams[sid] = ev.data.accumulatedText;
           }
 
-          // Update in-memory session list item immediately
           const sessItem = sessions.find((s) => s.id === sid);
+          let sidebarDirty = false;
           if (sessItem) {
             if (ev.data?.stepType === 'turn_complete') {
               sessItem.status = 'idle';
@@ -2388,18 +2639,20 @@ export function renderDashboardHtml(): string {
             if (typeof ev.data?.iterations === 'number') sessItem.iterations = ev.data.iterations;
             if (typeof ev.data?.totalToolCalls === 'number') sessItem.total_tool_calls = ev.data.totalToolCalls;
             if (typeof ev.data?.contextTokensUsed === 'number') sessItem.context_tokens_used = ev.data.contextTokensUsed;
-            renderSessionList();
+            sidebarDirty = true;
           }
 
-          // If this session is currently selected in the inspector, update DOM instantaneously (<16ms)
+          let mdDirty = false;
           if (selectedSessionId === sid) {
             document.getElementById('sessLiveStatusText').innerText = statusText;
-            const logFeedEl = document.getElementById('sessLiveLogFeed');
-            logFeedEl.innerHTML = sessionLiveLogs[sid]
-              .slice(-40)
-              .map((line) => \`<div>\${escapeHtml(line)}</div>\`)
-              .join('');
-            logFeedEl.scrollTop = logFeedEl.scrollHeight;
+            if (ev.data?.stepType !== 'text_delta') {
+              const logFeedEl = document.getElementById('sessLiveLogFeed');
+              logFeedEl.innerHTML = sessionLiveLogs[sid]
+                .slice(-40)
+                .map((line) => \`<div>\${escapeHtml(line)}</div>\`)
+                .join('');
+              logFeedEl.scrollTop = logFeedEl.scrollHeight;
+            }
 
             if (typeof ev.data?.iterations === 'number') {
               document.getElementById('sessMetricIterations').innerText = formatNumber(ev.data.iterations);
@@ -2413,7 +2666,7 @@ export function renderDashboardHtml(): string {
 
             if (typeof ev.data?.accumulatedText === 'string' && ev.data.accumulatedText.length > 0) {
               document.getElementById('sessOutputQuickStart').style.display = 'none';
-              setMarkdownContent(document.getElementById('sessOutputContent'), ev.data.accumulatedText);
+              mdDirty = true;
               const outBadgeEl = document.getElementById('sessOutputStateBadge');
               if (ev.data?.stepType === 'turn_complete') {
                 outBadgeEl.className = 'badge badge-completed';
@@ -2423,6 +2676,10 @@ export function renderDashboardHtml(): string {
                 outBadgeEl.innerText = '⚡ Streaming Live...';
               }
             }
+          }
+
+          if (sidebarDirty || mdDirty) {
+            scheduleStreamDomFlush(sid, sidebarDirty, mdDirty);
           }
 
           if (ev.data?.stepType === 'turn_complete' || ev.data?.stepType === 'error' || ev.data?.stepType === 'tool_done') {
@@ -2435,9 +2692,12 @@ export function renderDashboardHtml(): string {
       } catch {}
     };
 
-    // Initial load & periodic sync
+    // Initial load & periodic sync (skip when tab is hidden; less aggressive when SSE is live)
     refreshAll();
-    setInterval(refreshAll, 5000);
+    setInterval(() => {
+      if (document.hidden) return;
+      refreshAll();
+    }, 5000);
   </script>
 </body>
 </html>`;

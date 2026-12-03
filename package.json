@@ -15,9 +15,10 @@
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "session-mesh-mcp": "dist/index.js",
-    "agent-mesh-mcp": "dist/index.js",
-    "mcp-agent-orchestrator": "dist/index.js"
+    "session-mesh-mcp": "dist/bin.js",
+    "agent-mesh-mcp": "dist/bin.js",
+    "mcp-agent-orchestrator": "dist/bin.js",
+    "agent-orchestrator": "dist/bin.js"
   },
   "files": [
     "dist",
@@ -37,10 +38,10 @@
   "scripts": {
     "build": "tsc",
     "prepublishOnly": "npm run build",
-    "dev": "node --watch --import ./scripts/ts-loader.mjs src/index.ts",
-    "start": "node dist/index.js",
-    "test": "node --import ./scripts/ts-loader.mjs tests/test-path-utils.ts && node --import ./scripts/ts-loader.mjs tests/test-security.ts && node --import ./scripts/ts-loader.mjs tests/verify-orchestrator.ts && node --import ./scripts/ts-loader.mjs tests/test-session-mesh.ts",
-    "test:e2e": "npm run build && node --import ./scripts/ts-loader.mjs tests/test-e2e-stdio.ts",
+    "dev": "node --experimental-sqlite --no-warnings --watch --import ./scripts/ts-loader.mjs src/index.ts",
+    "start": "node --experimental-sqlite --no-warnings dist/index.js",
+    "test": "node --experimental-sqlite --no-warnings --import ./scripts/ts-loader.mjs tests/test-path-utils.ts && node --experimental-sqlite --no-warnings --import ./scripts/ts-loader.mjs tests/test-security.ts && node --experimental-sqlite --no-warnings --import ./scripts/ts-loader.mjs tests/verify-orchestrator.ts && node --experimental-sqlite --no-warnings --import ./scripts/ts-loader.mjs tests/test-session-mesh.ts && node --experimental-sqlite --no-warnings --import ./scripts/ts-loader.mjs tests/test-providers-and-orchestrator.ts",
+    "test:e2e": "npm run build && node --experimental-sqlite --no-warnings --import ./scripts/ts-loader.mjs tests/test-e2e-stdio.ts",
     "lint": "eslint",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
   },
@@ -55,8 +56,10 @@
     "pino": "^9.6.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.26.0",
     "@types/node": "^22.15.3",
     "eslint": "^9.26.0",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.32.0"
   }
 }

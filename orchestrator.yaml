@@ -9,9 +9,6 @@ server:
     default_safety_mode: "semi-autonomous" # autonomous | semi-autonomous | safe
     allowed_workspaces:
       - "./"
-      - "~"      # home directory (Linux/macOS/Windows)
-      - "D:/"    # Windows drive roots are ignored on Linux/macOS
-      - "C:/"
 
 inference:
   default_provider: "direct"
@@ -19,21 +16,33 @@ inference:
   tiers:
     fast:
       provider: "agy"
-      model: "gemini-3.8-flash-lite"
+      model: "gemini-3.8-flash-low"
     balanced:
       provider: "agy"
       model: "gemini-3.8-flash-high"
     heavy:
       provider: "agy_claude"
-      model: "claude-sonnet-4-6"
+      model: "claude-sonnet-5-5-high"
   providers:
     # Uses your local authenticated Antigravity installation — NO API KEYS NEEDED!
     agy:
       type: "agy"
       model: "gemini-3.8-flash-high"
+      fallback_models:
+        - "gemini-4-argon-high"
+        - "gemini-4-carbon-high"
+        - "gemini-4-hydrogen-high"
+        - "claude-sonnet-5-5-high"
+        - "gpt-oss-120b-medium"
     agy_claude:
       type: "agy"
-      model: "claude-sonnet-4-6"
+      model: "claude-sonnet-5-5-high"
+      fallback_models:
+        - "claude-opus-5-5-high"
+        - "gemini-4-neon-high"
+        - "gemini-4-argon-high"
+        - "gemini-3.8-flash-high"
+        - "gpt-oss-120b-medium"
 
 # Declarative agent definitions powered by your local agy models
 agents:
@@ -54,6 +63,48 @@ agents:
     provider: "agy_claude"
     tools: ["fs_read", "fs_list", "shell_exec"]
     system_prompt: "You are a staff reviewer focused on correctness, edge cases, and security."
+
+  database-architect:
+    role: "Database Schema & Query Architect"
+    provider: "agy"
+    tools: ["fs_read", "fs_write", "fs_list"]
+    system_prompt: "You design normalized schemas, migrations, indexes, and safe query patterns."
+
+  ts-backend-coder:
+    role: "TypeScript Backend Engineer"
+    provider: "agy"
+    tools: ["fs_read", "fs_write", "fs_list", "shell_exec"]
+    system_prompt: "You implement clean TypeScript backend APIs and services with strict type safety."
+
+  ts-backend-reviewer:
+    role: "Backend Architecture & Security Reviewer"
+    provider: "agy_claude"
+    tools: ["fs_read", "fs_list", "shell_exec"]
+    system_prompt: "You audit backend code for security vulnerabilities, concurrency bugs, and architecture."
+
+  frontend-designer:
+    role: "Frontend UI/UX Engineer"
+    provider: "agy_claude"
+    tools: ["fs_read", "fs_write", "fs_list"]
+    system_prompt: "You design accessible, responsive, and well-structured frontend components."
+
+  code-reviewer:
+    role: "Code Quality & Correctness Reviewer"
+    provider: "agy_claude"
+    tools: ["fs_read", "fs_list", "shell_exec"]
+    system_prompt: "You review diffs for bugs, edge cases, maintainability, and security."
+
+  qa-tester:
+    role: "QA & Automated Testing Specialist"
+    provider: "agy"
+    tools: ["fs_read", "fs_write", "fs_list", "shell_exec"]
+    system_prompt: "You write and execute comprehensive unit, integration, and regression tests."
+
+  swarm-architect:
+    role: "Multi-Agent System Architect"
+    provider: "agy_claude"
+    tools: ["fs_read", "fs_list"]
+    system_prompt: "You decompose complex features into modular architectures and clear execution plans."
 
 # Preset pipelines
 pipelines:
@@ -80,7 +131,7 @@ pipelines:
         output_artifact: "schema_spec.md"
         checkpoint: false
       - name: "security_audit"
-        agent: "backend-reviewer"
+        agent: "ts-backend-reviewer"
         input_artifacts: ["schema_spec.md"]
         checkpoint: true
 

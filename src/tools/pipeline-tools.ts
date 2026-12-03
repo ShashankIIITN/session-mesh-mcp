@@ -6,12 +6,11 @@ import { createLogger } from '../utils/logger.js';
 const logger = createLogger('pipeline-tools');
 
 export function registerPipelineTools(server: McpServer, dispatcher: Dispatcher): void {
-  // run_pipeline: Start a named pipeline
   server.tool(
     'run_pipeline',
     'Execute a predefined pipeline by name. Returns a job ID immediately.',
     {
-      pipeline_name: z.string().describe('Name of the pipeline to run (from orchestrator.yaml)'),
+      pipeline_name: z.string().trim().min(1).describe('Name of the pipeline to run (from orchestrator.yaml)'),
       inputs: z.record(z.string(), z.string()).optional().describe('Input key-value pairs for the pipeline'),
       workspace_path: z.string().optional().describe('Path to the workspace directory'),
       safety_mode: z.enum(['autonomous', 'semi-autonomous', 'safe']).optional().describe('Safety mode override'),
@@ -25,6 +24,7 @@ export function registerPipelineTools(server: McpServer, dispatcher: Dispatcher)
       } catch (error) {
         logger.error(`Failed to run pipeline ${pipeline_name}: ${error instanceof Error ? error.message : String(error)}`);
         return {
+          isError: true,
           content: [{ type: 'text' as const, text: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) }],
         };
       }

@@ -17,12 +17,23 @@ export interface SpawnAgentOptions {
 }
 
 export class AgentPool {
+  private static readonly MAX_AGENTS = 100;
   private agents = new Map<string, AgentRuntime>();
 
   /**
    * Spawn a new agent and return its ID.
    */
   spawn(options: SpawnAgentOptions): string {
+    if (this.agents.size >= AgentPool.MAX_AGENTS) {
+      // Evict oldest non-running agent if pool exceeds cap
+      for (const [id, runtime] of this.agents.entries()) {
+        if (runtime.getStatus() !== 'running') {
+          this.terminate(id);
+          break;
+        }
+      }
+    }
+
     const id = nanoid();
     const config: AgentConfig = {
       id,
@@ -53,13 +64,17 @@ export class AgentPool {
   }
 
   terminate(agentId: string): boolean {
-    const existed = this.agents.delete(agentId);
-    if (existed) logger.info({ agentId }, 'Agent terminated');
-    return existed;
+    const runtime = this.agents.get(agentId);
+    if (!runtime) return false;
+    runtime.setStatus('terminated');
+    runtime.getProvider().clearSessionState?.(agentId);
+    this.agents.delete(agentId);
+    logger.info({ agentId }, 'Agent terminated');
+    return true;
   }
 
   listAll(): AgentState[] {
-    return Array.from(this.agents.values()).map(a => a.getState());
+    return Array.from(this.agents.values()).map((a) => a.getState());
   }
 
   size(): number {
@@ -68,6 +83,10 @@ export class AgentPool {
 
   terminateAll(): void {
     const count = this.agents.size;
+    for (const [id, runtime] of this.agents.entries()) {
+      runtime.setStatus('terminated');
+      runtime.getProvider().clearSessionState?.(id);
+    }
     this.agents.clear();
     logger.info({ count }, 'All agents terminated');
   }

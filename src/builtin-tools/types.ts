@@ -18,6 +18,7 @@ export interface ToolContext {
   safety_mode: SafetyMode;
   job_id: string;
   agent_id: string;
+  signal?: AbortSignal;
 }
 
 /**

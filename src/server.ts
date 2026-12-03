@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { z } from 'zod';
+import { dirname, resolve, isAbsolute } from 'node:path';
 import { loadConfig } from './config/loader.js';
 import { SqliteStorageAdapter } from './storage/sqlite-adapter.js';
 import { createLogger } from './utils/logger.js';
@@ -8,13 +9,14 @@ import { ProviderRegistry } from './inference/provider-registry.js';
 import { BuiltinToolRegistry } from './builtin-tools/tool-registry.js';
 import { McpClientManager } from './mcp-bridge/mcp-client-manager.js';
 import { Dispatcher } from './orchestrator/dispatcher.js';
+import { PolicyEngine } from './orchestrator/policy-engine.js';
+import { registerStatusTools } from './tools/status-tools.js';
 import { registerSwarmTools } from './tools/swarm-tools.js';
 import { registerPipelineTools } from './tools/pipeline-tools.js';
 import { registerInteractiveTools } from './tools/interactive-tools.js';
 import { registerSessionMeshTools } from './tools/session-mesh-tools.js';
 import { SessionManager } from './sessions/session-manager.js';
 import { DashboardServer } from './dashboard/server.js';
-import { dirname, resolve, isAbsolute } from 'node:path';
 import { expandHome } from './utils/path-utils.js';
 import { VERSION } from './version.js';
 import type { OrchestratorConfig } from './config/schema.js';
@@ -28,12 +30,22 @@ export class OrchestratorServer {
   private providerRegistry: ProviderRegistry;
   private toolRegistry: BuiltinToolRegistry;
   private mcpClientManager: McpClientManager;
+  private policyEngine: PolicyEngine;
   private dispatcher: Dispatcher;
   private sessionManager: SessionManager;
   private dashboardServer: DashboardServer;
+  private shutdownPromise: Promise<void> | null = null;
+  private stdinEndListener: (() => void) | null = null;
 
   constructor(configPath?: string) {
     this.config = loadConfig(configPath);
+    const storageType = this.config.server.storage.type;
+    if (storageType !== 'sqlite') {
+      throw new Error(
+        `Unsupported storage type "${storageType}". Only "sqlite" is currently implemented.`,
+      );
+    }
+
     const basePath = configPath ? dirname(resolve(configPath)) : process.cwd();
     const connectionString = expandHome(this.config.server.storage.connection_string);
     const dbPath = isAbsolute(connectionString)
@@ -46,12 +58,14 @@ export class OrchestratorServer {
 
     this.toolRegistry = new BuiltinToolRegistry();
     this.mcpClientManager = new McpClientManager();
+    this.policyEngine = new PolicyEngine(this.config.server.security, basePath);
 
     this.dispatcher = new Dispatcher(
       this.config,
       this.storage,
       this.providerRegistry,
       this.toolRegistry,
+      this.policyEngine,
     );
 
     this.sessionManager = new SessionManager(
@@ -59,6 +73,7 @@ export class OrchestratorServer {
       this.providerRegistry,
       this.toolRegistry,
       this.config,
+      this.policyEngine,
     );
 
     this.dashboardServer = new DashboardServer(
@@ -70,154 +85,24 @@ export class OrchestratorServer {
     );
 
     this.mcpServer = new McpServer({
-      name: 'mcp-agent-orchestrator',
+      name: 'session-mesh-mcp',
       version: VERSION,
     });
 
     this.registerTools();
   }
 
-  // ── Tool Registration ──────────────────────────────────────────
-
   private registerTools(): void {
-    this.registerGetTaskStatus();
-    this.registerListJobs();
-    this.registerApproveCheckpoint();
-    this.registerGetConfig();
-
-    registerSwarmTools(this.mcpServer, this.dispatcher);
+    registerStatusTools(this.mcpServer, this.storage, this.config);
+    registerSwarmTools(this.mcpServer, this.dispatcher, this.config.server.port);
     registerPipelineTools(this.mcpServer, this.dispatcher);
     registerInteractiveTools(this.mcpServer, this.dispatcher, this.storage);
     registerSessionMeshTools(this.mcpServer, this.sessionManager);
 
-    logger.info('Registered all MCP tools (Phase 1 Status, Phase 3 Swarm/Pipeline/Interactive, Phase 5 Session Mesh)');
-  }
-
-  private registerGetTaskStatus(): void {
-    this.mcpServer.tool(
-      'get_task_status',
-      'Get the current status of a running task/job including progress, current step, and output.',
-      {
-        job_id: z.string().describe('The job ID to check status for'),
-        include_logs: z.boolean().optional().describe('Whether to include agent conversation logs'),
-      },
-      async ({ job_id, include_logs }) => {
-        const job = await this.storage.getJob(job_id);
-        if (!job) {
-          return {
-            content: [{ type: 'text' as const, text: JSON.stringify({ error: 'Job not found', job_id }) }],
-          };
-        }
-
-        const result: Record<string, unknown> = {
-          job_id: job.id,
-          status: job.status,
-          progress_percent: job.progress,
-          current_step: job.current_step,
-          output: job.output,
-          mode: job.mode,
-          created_at: job.created_at,
-          updated_at: job.updated_at,
-        };
-
-        const pendingCheckpoints = await this.storage.getPendingCheckpoints(job_id);
-        if (pendingCheckpoints.length > 0) {
-          result.pending_approvals = pendingCheckpoints.map((cp) => ({
-            checkpoint_id: cp.id,
-            stage_name: cp.stage_name,
-            action_description: cp.action_description,
-          }));
-        }
-
-        if (include_logs) {
-          result.logs = await this.storage.getAgentTranscript(job_id);
-        }
-
-        return {
-          content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
-        };
-      },
+    logger.info(
+      'Registered all MCP tools (Status, Swarm/Pipeline/Interactive, Session Mesh)',
     );
   }
-
-  private registerListJobs(): void {
-    this.mcpServer.tool(
-      'list_jobs',
-      'List all orchestrator jobs with their current statuses.',
-      {
-        limit: z.number().optional().default(20).describe('Maximum number of jobs to return'),
-      },
-      async ({ limit }) => {
-        const jobs = await this.storage.listJobs(limit);
-        return {
-          content: [{ type: 'text' as const, text: JSON.stringify({ jobs }, null, 2) }],
-        };
-      },
-    );
-  }
-
-  private registerApproveCheckpoint(): void {
-    this.mcpServer.tool(
-      'approve_checkpoint',
-      'Approve or reject a pending checkpoint in a pipeline execution.',
-      {
-        job_id: z.string().describe('The job ID containing the checkpoint'),
-        checkpoint_id: z.string().describe('The checkpoint ID to approve or reject'),
-        decision: z.enum(['approve', 'reject']).describe('Whether to approve or reject'),
-        feedback: z.string().optional().describe('Optional feedback for the decision'),
-      },
-      async ({ job_id, checkpoint_id, decision, feedback }) => {
-        const checkpoint = await this.storage.getCheckpoint(checkpoint_id);
-        if (!checkpoint || checkpoint.job_id !== job_id) {
-          return {
-            content: [
-              { type: 'text' as const, text: JSON.stringify({ error: 'Checkpoint not found' }) },
-            ],
-          };
-        }
-
-        await this.storage.resolveCheckpoint(checkpoint_id, decision, feedback);
-        const job = await this.storage.getJob(job_id);
-
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({
-                success: true,
-                checkpoint_id,
-                decision,
-                new_status: job?.status ?? 'unknown',
-              }),
-            },
-          ],
-        };
-      },
-    );
-  }
-
-  private registerGetConfig(): void {
-    this.mcpServer.tool(
-      'get_config',
-      'Get the current orchestrator configuration (sanitized, no API keys).',
-      {},
-      async () => {
-        // Deep-clone and redact API key env var names
-        const sanitized = structuredClone(this.config);
-        for (const provider of Object.values(sanitized.inference.providers)) {
-          if (provider.api_key_env) {
-            provider.api_key_env = '***';
-          }
-        }
-
-        return {
-          content: [{ type: 'text' as const, text: JSON.stringify(sanitized, null, 2) }],
-        };
-      },
-    );
-  }
-
-  // ── Lifecycle ──────────────────────────────────────────────────
 
   /**
    * Expose tools discovered on external MCP gateways to subagents.
@@ -229,14 +114,27 @@ export class OrchestratorServer {
     let count = 0;
 
     for (const remote of this.mcpClientManager.getAllTools()) {
-      const name = `mcp__${sanitize(remote.serverName)}__${sanitize(remote.originalName)}`.slice(0, 64);
+      let name = `mcp__${sanitize(remote.serverName)}__${sanitize(remote.originalName)}`.slice(0, 64);
+      if (this.toolRegistry.get(name)) {
+        const hash = createHash('sha256')
+          .update(remote.qualifiedName)
+          .digest('hex')
+          .slice(0, 6);
+        name = `${name.slice(0, 57)}_${hash}`;
+        logger.warn({ qualifiedName: remote.qualifiedName, disambiguatedName: name }, 'Gateway tool name collision resolved');
+      }
+
       this.toolRegistry.register({
         name,
         description: `[${remote.serverName}] ${remote.description}`,
         parameters: remote.inputSchema,
         execute: async (args, context) => {
           if (context.safety_mode === 'safe') {
-            return { success: false, output: '', error: 'Blocked: external MCP tools are not allowed in safe mode.' };
+            return {
+              success: false,
+              output: '',
+              error: 'Blocked: external MCP tools are not allowed in safe mode.',
+            };
           }
           const result = await this.mcpClientManager.callTool(remote.qualifiedName, args);
           return {
@@ -252,33 +150,74 @@ export class OrchestratorServer {
     if (count > 0) logger.info({ count }, 'Registered external MCP gateway tools for subagents');
   }
 
-
   async start(): Promise<void> {
     await this.storage.init();
     logger.info('Storage initialized');
 
-    if (Object.keys(this.config.mcp_gateways).length > 0) {
-      logger.info('Connecting to configured external MCP gateways...');
-      await this.mcpClientManager.connectAll(this.config.mcp_gateways);
-      this.registerGatewayTools();
-    }
-
-    try {
-      await this.dashboardServer.start();
-    } catch (err) {
-      logger.warn({ error: err }, 'Dashboard server failed to start, continuing MCP stdio server');
-    }
-
     const transport = new StdioServerTransport();
+    transport.onclose = () => {
+      logger.info('MCP stdio transport closed, initiating shutdown...');
+      void this.shutdown().finally(() => process.exit(0));
+    };
+
+    this.stdinEndListener = () => {
+      logger.info('stdin ended, initiating shutdown...');
+      void this.shutdown().finally(() => process.exit(0));
+    };
+    process.stdin.once('end', this.stdinEndListener);
+
     await this.mcpServer.connect(transport);
     logger.info('MCP Agent Orchestrator server started on stdio transport');
+
+    // Start dashboard without blocking MCP handshake
+    this.dashboardServer.start().catch((err) => {
+      logger.warn({ error: err }, 'Dashboard server failed to start, continuing MCP stdio server');
+    });
+
+    // Connect external MCP gateways asynchronously so slow `npx` downloads don't time out initialize
+    if (Object.keys(this.config.mcp_gateways).length > 0) {
+      logger.info('Connecting to configured external MCP gateways in background...');
+      this.mcpClientManager
+        .connectAll(this.config.mcp_gateways)
+        .then(() => this.registerGatewayTools())
+        .catch((err) => {
+          logger.error({ error: err }, 'External MCP gateway initialization failed');
+        });
+    }
   }
 
   async shutdown(): Promise<void> {
-    await this.dashboardServer.stop();
-    await this.mcpClientManager.disconnectAll();
-    await this.storage.close();
-    logger.info('Server shut down');
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
+    }
+
+    this.shutdownPromise = (async () => {
+      if (this.stdinEndListener) {
+        process.stdin.off('end', this.stdinEndListener);
+        this.stdinEndListener = null;
+      }
+
+      const steps: Array<{ name: string; fn: () => Promise<void> }> = [
+        { name: 'sessionManager', fn: () => this.sessionManager.shutdown() },
+        { name: 'dispatcher', fn: () => this.dispatcher.shutdown() },
+        { name: 'mcpServer', fn: () => this.mcpServer.close() },
+        { name: 'dashboardServer', fn: () => this.dashboardServer.stop() },
+        { name: 'mcpClientManager', fn: () => this.mcpClientManager.disconnectAll() },
+        { name: 'storage', fn: () => this.storage.close() },
+      ];
+
+      for (const step of steps) {
+        try {
+          await step.fn();
+        } catch (err) {
+          logger.warn({ step: step.name, error: err }, 'Error during server shutdown step');
+        }
+      }
+
+      logger.info('Server shut down');
+    })();
+
+    return this.shutdownPromise;
   }
 
   getConfig(): OrchestratorConfig {

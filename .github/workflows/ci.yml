@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [20, 22]
+        node: [22, 24]
 
     steps:
       - name: Checkout repository
@@ -32,6 +32,9 @@ jobs:
       - name: Typecheck & Build
         run: npm run build
 
+      - name: Lint
+        run: npm run lint
+
       - name: Run unit & integration test suites
         run: npm test
 
@@ -39,4 +42,35 @@ jobs:
         run: npm run test:e2e
 
       - name: Verify CLI diagnostics (doctor)
-        run: node dist/index.js doctor
+        run: node --experimental-sqlite --no-warnings dist/index.js doctor
+
+  python-package:
+    name: Python Wrapper Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build runtime & stage wheel
+        run: |
+          npm ci
+          npm run build
+          mkdir -p mcp_agent_orchestrator/_runtime
+          cp -r dist mcp_agent_orchestrator/_runtime/dist
+          cp package.json package-lock.json orchestrator.example.yaml mcp_agent_orchestrator/_runtime/
+          python -m pip install --upgrade pip build
+          python -m build
+          python -m pip install dist/*.whl
+          session-mesh-mcp --version
+          session-mesh-mcp doctor

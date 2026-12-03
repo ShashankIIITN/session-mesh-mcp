@@ -1,5 +1,8 @@
 node_modules/
 dist/
+coverage/
+*.tsbuildinfo
+.eslintcache
 data/*.db
 data/*.db-shm
 data/*.db-wal
@@ -14,6 +17,11 @@ Thumbs.db
 scaffold.ps1
 build/
 *.egg-info/
+*.whl
+.eggs/
+.venv/
+venv/
+.pytest_cache/
 __pycache__/
 *.pyc
 mcp_agent_orchestrator/_runtime/

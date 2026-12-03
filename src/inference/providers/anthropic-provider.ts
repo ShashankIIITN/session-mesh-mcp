@@ -1,13 +1,19 @@
 import { createLogger } from '../../utils/logger.js';
+import { fetchWithRetry, normalizeBaseUrl } from '../http-utils.js';
 import type {
   LLMProvider,
   ChatMessage,
   CompletionOptions,
   CompletionResponse,
-  ToolCall
+  ToolCall,
 } from '../types.js';
 
 const logger = createLogger('provider:anthropic');
+
+type AnthropicContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+  | { type: 'tool_result'; tool_use_id: string; content: string };
 
 /**
  * Native Anthropic Messages API provider (`/v1/messages`).
@@ -16,29 +22,49 @@ const logger = createLogger('provider:anthropic');
  */
 export class AnthropicProvider implements LLMProvider {
   private static readonly API_VERSION = '2023-06-01';
+  private readonly baseUrl: string;
 
   constructor(
     public readonly name: string,
     private apiKey: string,
     private defaultModel: string,
-    private baseUrl = 'https://api.anthropic.com'
-  ) {}
+    baseUrl = 'https://api.anthropic.com',
+  ) {
+    this.baseUrl = normalizeBaseUrl(baseUrl, true);
+  }
 
   async complete(
     messages: ChatMessage[],
-    options?: CompletionOptions
+    options?: CompletionOptions,
   ): Promise<CompletionResponse> {
+    if (!this.apiKey) {
+      return {
+        content: `Anthropic provider "${this.name}" is missing an API key.`,
+        finish_reason: 'error',
+      };
+    }
+
     const model = options?.model && options.model !== 'default' ? options.model : this.defaultModel;
 
     const systemParts: string[] = [];
-    const converted: Array<{ role: 'user' | 'assistant'; content: any }> = [];
+    const converted: Array<{ role: 'user' | 'assistant'; content: AnthropicContentBlock[] }> = [];
+
+    const pushTurn = (role: 'user' | 'assistant', blocks: AnthropicContentBlock[]) => {
+      if (blocks.length === 0) return;
+      const last = converted[converted.length - 1];
+      if (last && last.role === role) {
+        last.content.push(...blocks);
+      } else {
+        converted.push({ role, content: blocks });
+      }
+    };
 
     for (const msg of messages) {
       if (msg.role === 'system') {
-        systemParts.push(msg.content);
+        if (msg.content) systemParts.push(msg.content);
       } else if (msg.role === 'assistant') {
-        const blocks: any[] = [];
-        const hasCalls = msg.tool_calls && msg.tool_calls.length > 0;
+        const blocks: AnthropicContentBlock[] = [];
+        const hasCalls = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
         if (msg.content && !(hasCalls && msg.content.startsWith('Calling '))) {
           blocks.push({ type: 'text', text: msg.content });
         }
@@ -46,22 +72,25 @@ export class AnthropicProvider implements LLMProvider {
           blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments ?? {} });
         }
         if (blocks.length === 0) blocks.push({ type: 'text', text: '...' });
-        converted.push({ role: 'assistant', content: blocks });
+        pushTurn('assistant', blocks);
       } else if (msg.role === 'tool') {
-        const block = { type: 'tool_result', tool_use_id: msg.tool_call_id, content: msg.content };
-        const last = converted[converted.length - 1];
-        // Consecutive tool results must live in one user turn
-        if (last && last.role === 'user' && Array.isArray(last.content) && last.content[0]?.type === 'tool_result') {
-          last.content.push(block);
-        } else {
-          converted.push({ role: 'user', content: [block] });
-        }
+        pushTurn('user', [
+          {
+            type: 'tool_result',
+            tool_use_id: msg.tool_call_id || 'unknown_tool_call',
+            content: msg.content || '',
+          },
+        ]);
       } else {
-        converted.push({ role: 'user', content: msg.content });
+        pushTurn('user', [{ type: 'text', text: msg.content || '...' }]);
       }
     }
 
-    const payload: any = {
+    if (converted.length === 0 || converted[0].role !== 'user') {
+      converted.unshift({ role: 'user', content: [{ type: 'text', text: '...' }] });
+    }
+
+    const payload: Record<string, unknown> = {
       model,
       max_tokens: options?.max_tokens ?? 4096,
       messages: converted,
@@ -70,7 +99,7 @@ export class AnthropicProvider implements LLMProvider {
     if (options?.temperature !== undefined) payload.temperature = options.temperature;
     if (options?.stop) payload.stop_sequences = options.stop;
     if (options?.tools && options.tools.length > 0) {
-      payload.tools = options.tools.map(t => ({
+      payload.tools = options.tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters,
@@ -78,29 +107,48 @@ export class AnthropicProvider implements LLMProvider {
     }
 
     try {
-      const response = await fetch(`${this.baseUrl}/v1/messages`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': this.apiKey,
-          'anthropic-version': AnthropicProvider.API_VERSION,
+      const response = await fetchWithRetry(
+        `${this.baseUrl}/v1/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': this.apiKey,
+            'anthropic-version': AnthropicProvider.API_VERSION,
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify(payload),
-      });
+        {
+          timeoutMs: options?.timeoutMs ?? 120_000,
+          signal: options?.signal,
+          label: `Anthropic(${this.name})`,
+        },
+      );
 
       if (!response.ok) {
         const detail = await response.text().catch(() => '');
-        logger.error(`Anthropic HTTP Error: ${response.status} ${response.statusText} ${detail.slice(0, 300)}`);
-        return { content: '', finish_reason: 'error' };
+        const msg = `Anthropic HTTP ${response.status} ${response.statusText}${detail ? `: ${detail.slice(0, 300)}` : ''}`;
+        logger.error(msg);
+        return { content: msg, finish_reason: 'error' };
       }
 
-      const data: any = await response.json();
+      const data = (await response.json()) as {
+        content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+        stop_reason?: string;
+        usage?: {
+          input_tokens?: number;
+          output_tokens?: number;
+          cache_read_input_tokens?: number;
+          cache_creation_input_tokens?: number;
+        };
+      };
+
       let content = '';
       const toolCalls: ToolCall[] = [];
 
       for (const block of data.content ?? []) {
-        if (block.type === 'text') content += block.text;
-        if (block.type === 'tool_use') {
+        if (block.type === 'text' && block.text) content += block.text;
+        if (block.type === 'tool_use' && block.id && block.name) {
           toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
         }
       }
@@ -108,6 +156,16 @@ export class AnthropicProvider implements LLMProvider {
       let finish_reason: CompletionResponse['finish_reason'] = 'stop';
       if (toolCalls.length > 0) finish_reason = 'tool_calls';
       else if (data.stop_reason === 'max_tokens') finish_reason = 'length';
+      else if (data.stop_reason === 'refusal') {
+        finish_reason = 'error';
+        if (!content) content = 'Anthropic refused to fulfill the request.';
+      }
+
+      const promptTokens =
+        (data.usage?.input_tokens ?? 0) +
+        (data.usage?.cache_read_input_tokens ?? 0) +
+        (data.usage?.cache_creation_input_tokens ?? 0);
+      const completionTokens = data.usage?.output_tokens ?? 0;
 
       return {
         content,
@@ -115,26 +173,32 @@ export class AnthropicProvider implements LLMProvider {
         finish_reason,
         usage: data.usage
           ? {
-              prompt_tokens: data.usage.input_tokens ?? 0,
-              completion_tokens: data.usage.output_tokens ?? 0,
-              total_tokens: (data.usage.input_tokens ?? 0) + (data.usage.output_tokens ?? 0),
+              prompt_tokens: promptTokens,
+              completion_tokens: completionTokens,
+              total_tokens: promptTokens + completionTokens,
             }
           : undefined,
       };
     } catch (error) {
-      logger.error({ error }, 'Error in Anthropic completion');
-      return { content: '', finish_reason: 'error' };
+      const msg = `Anthropic completion error: ${error instanceof Error ? error.message : String(error)}`;
+      logger.error({ error }, msg);
+      return { content: msg, finish_reason: 'error' };
     }
   }
 
   async healthCheck(): Promise<boolean> {
+    if (!this.apiKey) return false;
     try {
-      const response = await fetch(`${this.baseUrl}/v1/models`, {
-        headers: {
-          'x-api-key': this.apiKey,
-          'anthropic-version': AnthropicProvider.API_VERSION,
+      const response = await fetchWithRetry(
+        `${this.baseUrl}/v1/models`,
+        {
+          headers: {
+            'x-api-key': this.apiKey,
+            'anthropic-version': AnthropicProvider.API_VERSION,
+          },
         },
-      });
+        { timeoutMs: 10_000, maxRetries: 1, label: `AnthropicHealth(${this.name})` },
+      );
       return response.ok;
     } catch (error) {
       logger.error({ error }, 'Anthropic health check failed');
