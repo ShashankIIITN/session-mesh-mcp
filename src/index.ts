@@ -87,17 +87,17 @@ inference:
   tiers:
     fast:
       provider: "agy"
-      model: "gemini-3.8-flash-low"
+      model: "gemini-4-carbon-low"
     balanced:
       provider: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"
     heavy:
       provider: "agy_claude"
       model: "claude-sonnet-5-5-high"
   providers:
     agy:
       type: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"
     agy_claude:
       type: "agy"
       model: "claude-sonnet-5-5-high"

@@ -147,6 +147,11 @@ try {
   assert.ok(html.includes("replace(/&/g, '&amp;')"), 'dashboard UI must escape HTML');
   assert.ok(!html.includes('onclick="triggerQuickPrompt(${JSON.stringify'), 'inline prompt onclick XSS must be absent');
   assert.ok(!html.includes("onclick=\"selectSession('"), 'inline session onclick interpolation must be absent');
+  assert.ok(html.includes('color-scheme: dark'), 'dashboard UI must declare dark color-scheme');
+  assert.ok(html.includes('role="tablist"'), 'dashboard navigation must expose accessible tablist');
+  assert.ok(html.includes('aria-modal="true"'), 'dashboard dialogs must set aria-modal');
+  assert.ok(html.includes('md-table-wrap'), 'dashboard markdown renderer must wrap tables for scroll');
+  assert.strictEqual((html.match(/<main\b/g) ?? []).length, 1, 'dashboard UI must have exactly one <main> landmark');
   await dash.stop();
   dash = undefined;
   console.log('3️⃣ Dashboard host/origin/token/XSS/redaction checks ✅');

@@ -120,20 +120,17 @@ const HEAVY_FALLBACK_MODELS = [
   'claude-sonnet-5-5-high',
   'claude-opus-5-5-high',
   'gemini-4-neon-high',
-  'gemini-4-argon-high',
   'gemini-4-carbon-high',
   'gemini-4-hydrogen-high',
-  'gemini-3.8-flash-high',
-  'gpt-oss-120b-medium',
+  'claude-sonnet-5-5-medium',
 ];
 
 const FAST_FALLBACK_MODELS = [
-  'gemini-3.8-flash-low',
   'gemini-4-carbon-low',
-  'gemini-4-argon-low',
+  'gemini-4-hydrogen-low',
+  'gemini-4-neon-low',
   'claude-sonnet-5-5-low',
-  'gpt-oss-120b-medium',
-  'gemini-3.8-flash-high',
+  'gemini-4-carbon-high',
 ];
 
 interface AgyRawToolCall {
@@ -146,6 +143,7 @@ interface AgyCliResponse {
   conversation_id?: string;
   status?: string;
   response?: string;
+  error?: string;
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
@@ -283,7 +281,7 @@ export class AgyProvider implements LLMProvider {
   constructor(name = 'agy', options?: AgyProviderOptions) {
     this.name = name;
     this.binaryPath = findAgyBinaryPath(options?.binaryPath);
-    this.defaultModel = options?.defaultModel || 'gemini-3.8-flash-high';
+    this.defaultModel = options?.defaultModel || 'gemini-4-carbon-high';
     this.effort = options?.effort || 'medium';
     this.fallbackModels = options?.fallbackModels;
   }
@@ -342,8 +340,17 @@ export class AgyProvider implements LLMProvider {
   public normalizeModelName(model: string): string {
     const trimmed = model.trim();
     const lower = trimmed.toLowerCase();
-    if (lower === 'gemini-3.8-flash-lite') {
-      return 'gemini-3.8-flash-low';
+    if (lower === 'gemini-3.8-flash-lite' || lower === 'gemini-3.8-flash-low') {
+      return 'gemini-4-carbon-low';
+    }
+    if (lower === 'gemini-3.8-flash-high' || lower === 'gemini-3.8-flash') {
+      return 'gemini-4-carbon-high';
+    }
+    if (lower === 'gemini-4-argon-high' || lower === 'gemini-4-argon') {
+      return 'gemini-4-neon-high';
+    }
+    if (lower === 'gemini-4-argon-low') {
+      return 'gemini-4-carbon-low';
     }
     if (lower === 'claude-sonnet-4-6' || lower === 'claude-sonnet' || lower === 'claude-sonnet-5-5') {
       return 'claude-sonnet-5-5-high';
@@ -375,7 +382,9 @@ export class AgyProvider implements LLMProvider {
     return (
       /\b(429|resource_exhausted|rate[ _-]?limit|too many requests|quota exceeded|individual quota reached)\b/i.test(
         errText,
-      ) || /is not recognized as a known model/i.test(errText)
+      ) ||
+      /is not recognized as a known model/i.test(errText) ||
+      /invalid model selection/i.test(errText)
     );
   }
 
@@ -570,7 +579,7 @@ export class AgyProvider implements LLMProvider {
           );
 
           if (outputJson.status && outputJson.status !== 'SUCCESS') {
-            const respText = outputJson.response || 'Error from agy CLI';
+            const respText = outputJson.error || outputJson.response || 'Error from agy CLI';
             if (this.isQuotaOrModelError(respText)) {
               AgyProvider.markModelExhausted(candidateModel);
               if (i < candidates.length - 1) {
@@ -619,9 +628,10 @@ export class AgyProvider implements LLMProvider {
       }
 
       if (outputJson.status !== 'SUCCESS') {
-        logger.error({ status: outputJson.status }, 'agy completion returned non-success');
+        const errorDetail = outputJson.error || outputJson.response || 'Error from agy CLI';
+        logger.error({ status: outputJson.status, error: errorDetail }, 'agy completion returned non-success');
         return {
-          content: outputJson.response || 'Error from agy CLI',
+          content: errorDetail,
           finish_reason: 'error',
         };
       }
@@ -1016,10 +1026,15 @@ export class AgyProvider implements LLMProvider {
             if (typeof resObj.conversation_id === 'string') {
               resolvedConversationId = resObj.conversation_id;
             }
+            const errStr =
+              typeof resObj.error === 'string' && resObj.error.trim()
+                ? resObj.error.trim()
+                : undefined;
             finalResult = {
               conversation_id: resolvedConversationId,
               status: resObj.status || 'SUCCESS',
               response: typeof resObj.response === 'string' ? resObj.response : streamedText,
+              error: errStr,
               usage: resObj.usage,
             };
             return;
@@ -1078,10 +1093,15 @@ export class AgyProvider implements LLMProvider {
         if (finalResult) {
           const combinedIn = totalInputTokens || finalResult.usage?.input_tokens || 0;
           const combinedOut = totalOutputTokens || finalResult.usage?.output_tokens || 0;
+          const resultStatus = finalResult.status || 'SUCCESS';
+          const fallbackErr =
+            finalResult.error ||
+            (resultStatus !== 'SUCCESS' && !finalResult.response && stderr.trim() ? stderr.trim() : undefined);
           succeed({
             conversation_id: finalResult.conversation_id || resolvedConversationId,
-            status: finalResult.status || 'SUCCESS',
+            status: resultStatus,
             response: finalResult.response || streamedText,
+            error: fallbackErr,
             usage: {
               input_tokens: combinedIn,
               output_tokens: combinedOut,

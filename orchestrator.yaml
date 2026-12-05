@@ -16,10 +16,10 @@ inference:
   tiers:
     fast:
       provider: "agy"
-      model: "gemini-3.8-flash-low"
+      model: "gemini-4-carbon-low"
     balanced:
       provider: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"
     heavy:
       provider: "agy_claude"
       model: "claude-sonnet-5-5-high"
@@ -27,22 +27,22 @@ inference:
     # Uses your local authenticated Antigravity installation — NO API KEYS NEEDED!
     agy:
       type: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"
       fallback_models:
-        - "gemini-4-argon-high"
-        - "gemini-4-carbon-high"
+        - "gemini-4-carbon-low"
         - "gemini-4-hydrogen-high"
+        - "gemini-4-neon-high"
         - "claude-sonnet-5-5-high"
-        - "gpt-oss-120b-medium"
+        - "claude-opus-5-5-high"
     agy_claude:
       type: "agy"
       model: "claude-sonnet-5-5-high"
       fallback_models:
         - "claude-opus-5-5-high"
+        - "claude-sonnet-5-5-medium"
         - "gemini-4-neon-high"
-        - "gemini-4-argon-high"
-        - "gemini-3.8-flash-high"
-        - "gpt-oss-120b-medium"
+        - "gemini-4-carbon-high"
+        - "gemini-4-hydrogen-high"
 
 # Declarative agent definitions powered by your local agy models
 agents:

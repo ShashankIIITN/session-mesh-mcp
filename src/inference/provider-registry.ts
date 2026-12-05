@@ -39,7 +39,7 @@ export class ProviderRegistry {
           case 'agy':
           case 'antigravity':
             provider = new AgyProvider(name, {
-              defaultModel: model || 'gemini-3.8-flash-high',
+              defaultModel: model || 'gemini-4-carbon-high',
               binaryPath: providerConfig.binary_path,
               effort: providerConfig.effort,
               fallbackModels: providerConfig.fallback_models,

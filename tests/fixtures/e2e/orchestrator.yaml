@@ -14,4 +14,4 @@ inference:
   providers:
     agy:
       type: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"

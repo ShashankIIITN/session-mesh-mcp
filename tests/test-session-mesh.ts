@@ -210,7 +210,7 @@ async function runSessionMeshTests() {
       parent_session_id: 'coordinator-session-1',
     });
     assert.strictEqual(fastResearcher.tier, 'fast');
-    assert.ok(fastResearcher.model === 'gemini-3.8-flash-low' || fastResearcher.model === 'gemini-3.8-flash-lite');
+    assert.strictEqual(fastResearcher.model, 'gemini-4-carbon-low');
     assert.ok((fastResearcher.context_tokens_used ?? 0) > 0, 'Should track isolated context tokens used');
 
     const restricted = await sessionManager.invokeSession({
@@ -359,13 +359,16 @@ async function runSessionMeshTests() {
     AgyProvider.resetCooldowns();
     const agy = new AgyProvider('agy_test', { defaultModel: 'claude-sonnet-5-5-high' });
     assert.strictEqual(agy.normalizeModelName('claude-sonnet-4-6'), 'claude-sonnet-5-5-high');
-    assert.strictEqual(agy.normalizeModelName('gemini-3.8-flash-lite'), 'gemini-3.8-flash-low');
+    assert.strictEqual(agy.normalizeModelName('gemini-3.8-flash-lite'), 'gemini-4-carbon-low');
+    assert.strictEqual(agy.normalizeModelName('gemini-3.8-flash-high'), 'gemini-4-carbon-high');
+    assert.strictEqual(agy.normalizeModelName('gemini-4-argon-high'), 'gemini-4-neon-high');
 
     const heavyChain = agy.getCandidateModels('claude-sonnet-4-6');
     assert.strictEqual(heavyChain[0], 'claude-sonnet-5-5-high');
     assert.ok(heavyChain.includes('claude-opus-5-5-high'));
     assert.ok(heavyChain.includes('gemini-4-neon-high'));
-    assert.ok(heavyChain.includes('gpt-oss-120b-medium'));
+    assert.ok(heavyChain.includes('gemini-4-carbon-high'));
+    assert.ok(heavyChain.includes('gemini-4-hydrogen-high'));
 
     AgyProvider.markModelExhausted('claude-sonnet-5-5-high');
     const rotatedChain = agy.getCandidateModels('claude-sonnet-4-6');
@@ -373,8 +376,19 @@ async function runSessionMeshTests() {
     assert.strictEqual(rotatedChain[0], 'claude-opus-5-5-high');
 
     const fastChain = agy.getCandidateModels('gemini-3.8-flash-lite');
-    assert.strictEqual(fastChain[0], 'gemini-3.8-flash-low');
-    assert.ok(fastChain.includes('gemini-4-carbon-low'));
+    assert.strictEqual(fastChain[0], 'gemini-4-carbon-low');
+    assert.ok(fastChain.includes('gemini-4-hydrogen-low'));
+
+    const internalAgy = agy as unknown as { isQuotaOrModelError(errText: string): boolean };
+    assert.strictEqual(
+      internalAgy.isQuotaOrModelError('error: invalid model selection: model gemini-3.8-flash-low is not recognized as a known model'),
+      true,
+    );
+    assert.strictEqual(
+      internalAgy.isQuotaOrModelError('invalid model selection (--model "x")'),
+      true,
+    );
+
     AgyProvider.resetCooldowns();
     console.log('   ✅ Multi-model fallback chain, cooldown skipping, and alias normalization verified.\n');
 

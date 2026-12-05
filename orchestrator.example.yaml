@@ -17,7 +17,7 @@ server:
 #
 # 1. LOCAL SETUP (ZERO API KEYS):
 #    - "agy": Uses your locally authenticated Antigravity CLI installation.
-#      Supports models like "gemini-3.8-flash-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high", etc.
+#      Supports models like "gemini-4-carbon-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high", etc.
 #    - "ollama": Local Ollama server (e.g., http://localhost:11434).
 #
 # 2. CLOUD API KEYS:
@@ -31,10 +31,10 @@ inference:
   tiers:
     fast:
       provider: "agy"
-      model: "gemini-3.8-flash-low"
+      model: "gemini-4-carbon-low"
     balanced:
       provider: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"
     heavy:
       provider: "agy_claude"
       model: "claude-sonnet-5-5-high"
@@ -42,7 +42,7 @@ inference:
     # ── Option A: Local Antigravity (Zero API Keys) ──
     agy:
       type: "agy"
-      model: "gemini-3.8-flash-high"
+      model: "gemini-4-carbon-high"
       # binary_path: "C:/custom/path/to/agy.exe" # optional (auto-detected by default)
 
     agy_claude:

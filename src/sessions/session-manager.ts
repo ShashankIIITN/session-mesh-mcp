@@ -133,9 +133,9 @@ export class SessionManager {
     }
 
     if (providerType === 'agy' || keyLower.startsWith('agy')) {
-      if (tier === 'fast') return 'gemini-3.8-flash-low';
-      if (tier === 'heavy') return 'gemini-4-argon-high';
-      return providerCfg?.model || 'gemini-3.8-flash-high';
+      if (tier === 'fast') return 'gemini-4-carbon-low';
+      if (tier === 'heavy') return 'claude-sonnet-5-5-high';
+      return providerCfg?.model || 'gemini-4-carbon-high';
     }
 
     return providerCfg?.model || 'default';

@@ -108,7 +108,7 @@ function discoverSystemAgents(
 
           let name = entry.name;
           let role = `Specialist for ${entry.name}`;
-          let model = 'gemini-3.8-flash-high';
+          let model = 'gemini-4-carbon-high';
           let systemPrompt = raw;
 
           if (frontmatterMatch) {

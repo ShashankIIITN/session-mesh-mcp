@@ -31,7 +31,7 @@ export function registerSessionMeshTools(
         .enum(['fast', 'balanced', 'heavy'])
         .optional()
         .describe('Cost & capability tier: "fast" (low-cost exploration/subtasks), "balanced" (standard implementation), "heavy" (frontier reasoning/auditing)'),
-      model: z.string().optional().describe('Explicit model override (e.g. "claude-sonnet-4-6", "gemini-3.8-flash-high", "gemini-3.8-flash-lite")'),
+      model: z.string().optional().describe('Explicit model override (e.g. "claude-sonnet-5-5-high", "gemini-4-carbon-high", "gemini-4-carbon-low")'),
       provider: z.string().optional().describe('Inference provider ("agy", "agy_claude", "gemini", "anthropic", "openai", "ollama")'),
       allowed_tools: z.array(z.string()).optional().describe('Tools the specialist is allowed to use (default: preset tools or all)'),
       workspace_path: z.string().optional().describe('Workspace directory path for tool execution (default: "./")'),
